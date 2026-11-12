@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.sketchaudio.sketchtape.capture</string>
+<key>CFBundleName</key><string>Sketch Tape Capture</string>
+<key>CFBundleExecutable</key><string>SketchTapeCapture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+<key>NSCameraUsageDescription</key><string>Sketch Tape uses the camera when you turn on camera preview or record a performance.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Sketch Tape captures the display, region, or window you select when you request a snapshot or desktop recording.</string>
+<key>NSCameraUseContinuityCameraDeviceType</key><true/>
+</dict></plist>

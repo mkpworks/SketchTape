@@ -1,0 +1,611 @@
+#include "Plugin.h"
+#include "Theme.h"
+#include <CoreFoundation/CFRunLoop.h>
+#include <CoreMIDI/MIDIServices.h>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+using namespace sketch;
+using namespace juce;
+namespace fs = std::filesystem;
+void check(bool ok, const char *message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+struct Clock final : AudioPlayHead {
+    PositionInfo p;
+    Optional<PositionInfo> getPosition() const override {
+        return p;
+    }
+};
+// A causal 37-frame insert. The test host can explicitly schedule the source early.
+struct DelayInsert {
+    std::array<float, 37> memory{};
+    unsigned head = 0;
+    float render(float sample) {
+        float out = memory[head];
+        memory[head] = sample;
+        head = (head + 1) % memory.size();
+        return out;
+    }
+};
+int main(int argc, char **argv) {
+    auto root = fs::temp_directory_path() / ("TapeProcessor-" + uuid());
+    try {
+        ScopedJuceInitialiser_GUI gui;
+        const bool testMidi = SystemStats::getEnvironmentVariable("SKETCH_TAPE_TEST_MIDI", "") == "1";
+        MIDIClientRef midiClient = 0;
+        MIDIEndpointRef source = 0;
+        auto dispatch = [] { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.10, false); };
+        if (testMidi) {
+            check(MIDIClientCreate(CFSTR("Sketch Tape test"), nullptr, nullptr, &midiClient) == noErr &&
+                      MIDISourceCreateWithProtocol(midiClient, CFSTR("Sketch Tape marker test"),
+                                                   kMIDIProtocol_1_0, &source) == noErr,
+                  "create a virtual MIDI source");
+            dispatch();
+        }
+        // Exercise the real editor against host transitions, including recording-only hosts.
+        {
+            Tape transport;
+            Clock host;
+            MidiBuffer events;
+            AudioBuffer<float> audio(1, 64);
+            audio.clear();
+            transport.setPlayConfigDetails(1, 1, 48000, 64);
+            transport.prepareToPlay(48000, 64);
+            transport.settings.root = root / "transport-ui";
+            transport.settings.follow = true;
+            transport.setPlayHead(&host);
+            auto view = std::unique_ptr<AudioProcessorEditor>(transport.createEditor());
+            auto button = [&](const String &title) -> TextButton * {
+                for (auto *child : view->getChildren())
+                    if (auto *b = dynamic_cast<TextButton *>(child); b && b->getTitle() == title)
+                        return b;
+                return nullptr;
+            };
+            auto refresh = [&] {
+                for (int tick = 0; tick < 4; ++tick)
+                    dispatch();
+            };
+            check(!button("Pause preview"), "pause is removed");
+            check(button("Record")->isVisible() && !button("Stop")->isVisible() &&
+                  !button("Play selection")->isVisible(), "empty tape only offers Record");
+            transport.toggleCapture();
+            host.p.setIsPlaying(true);
+            transport.processBlock(audio, events);
+            refresh();
+            check(button("Stop")->isVisible() && !button("Record")->isVisible() &&
+                  !button("Selection start")->isVisible(), "following running host offers only Stop");
+            host.p.setIsPlaying(false);
+            transport.processBlock(audio, events);
+            for (int retry = 0; retry < 100; ++retry) {
+                try {
+                    if (inspect(transport.selected).frames > 0)
+                        break;
+                } catch (const std::exception &) {
+                    // The writer publishes the initial manifest asynchronously.
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            refresh();
+            check(button("Stop")->isVisible() && button("Play selection")->isVisible(),
+                  "waiting capture restores preview while retaining Stop");
+            host.p.setIsRecording(true);
+            transport.processBlock(audio, events);
+            refresh();
+            check(!button("Play selection")->isVisible(), "host recording also locks local transport");
+            button("Stop")->onClick();
+            check(!transport.recorder.busy() && !button("Stop")->isVisible() &&
+                  !button("Record")->isVisible(), "stop disarms capture without exposing controls under running host");
+            host.p.setIsRecording(false);
+            transport.processBlock(audio, events);
+            refresh();
+            check(button("Record")->isVisible() && button("Play selection")->isVisible(),
+                  "host stop restores local controls");
+            transport.preview.position = inspect(transport.selected).frames;
+            button("Play selection")->onClick();
+            check(transport.preview.playing && !button("Play selection")->isVisible() &&
+                  button("Stop")->isVisible(), "Play at tape end restarts and disappears during preview");
+            button("Stop")->onClick();
+            check(!transport.preview.playing && button("Play selection")->isVisible() &&
+                  !button("Stop")->isVisible(), "preview stop restores Play without a redundant Stop");
+            TextButton *settings = nullptr;
+            for (auto *child : view->getChildren())
+                if (auto *b = dynamic_cast<TextButton *>(child); b && b->getButtonText() == "Settings")
+                    settings = b;
+            check(settings, "settings button");
+            settings->onClick();
+            check(!button("Record")->isVisible(), "settings hides transport");
+            settings->onClick();
+            check(button("Record")->isVisible() && !button("Stop")->isVisible(),
+                  "returning from settings preserves availability");
+            transport.settings.follow = false;
+            transport.toggleCapture();
+            refresh();
+            check(button("Stop")->isVisible() && !button("Record")->isVisible() &&
+                  !button("Play selection")->isVisible(), "free recording offers only Stop");
+            transport.releaseResources();
+            transport.setPlayHead(nullptr);
+        }
+        Tape a, b;
+        Clock clock;
+        MidiBuffer midi;
+        constexpr int block = 64, rate = 48000, cycle = 640;
+        a.setPlayConfigDetails(1, 1, rate, block);
+        a.prepareToPlay(rate, block);
+        a.setPlayHead(&clock);
+        a.settings.root = root;
+        a.settings.sessionLabel = "Test/Project";
+        a.updateTrackProperties({String("Test bass"), {}});
+        a.settings.follow = true;
+        std::unique_ptr<AudioProcessorEditor> editor(a.createEditor());
+        check(editor->getWidth() >= 740, "editor layout");
+        TextButton *transportRecord = nullptr;
+        for (auto *child : editor->getChildren())
+            if (auto *button = dynamic_cast<TextButton *>(child); button && button->getTitle() == "Record")
+                transportRecord = button;
+        check(transportRecord, "transport record button exists");
+        TextButton *mode = nullptr;
+        for (auto *child : editor->getChildren())
+            if (auto *button = dynamic_cast<TextButton *>(child); button && button->getTitle() == "Recording mode")
+                mode = button;
+        check(mode && mode->getToggleState(), "Follow Transport mode");
+        mode->setToggleState(false, dontSendNotification);
+        mode->onClick();
+        check(!a.settings.follow && mode->getButtonText() == "Free Record", "Free Record mode");
+        mode->setToggleState(true, dontSendNotification);
+        mode->onClick();
+        check(a.settings.follow && mode->getButtonText() == "Follow Transport", "Follow Transport restored");
+
+        transportRecord->onClick();
+        editor.reset();
+        AudioBuffer<float> buffer(1, block);
+        clock.p.setBpm(120);
+        clock.p.setEditOriginTime(7200.25);
+        clock.p.setIsLooping(true);
+        clock.p.setLoopPoints(AudioPlayHead::LoopPoints{0, cycle / 24000.});
+        clock.p.setIsPlaying(true);
+        clock.p.setTimeSignature(AudioPlayHead::TimeSignature{4, 4});
+        a.setNonRealtime(true);
+        buffer.clear();
+        a.processBlock(buffer, midi);
+        a.setNonRealtime(false);
+        a.processBlockBypassed(buffer, midi);
+        check(a.recorder.elapsed() == 0, "bypass/offline");
+        DelayInsert upstream;
+        for (int pos = 0; pos < 3 * cycle; pos += block) {
+            clock.p.setTimeInSamples(pos % cycle);
+            clock.p.setPpqPosition((pos % cycle) / 24000.);
+            std::array<float, block> expected;
+            for (int i = 0; i < block; ++i) {
+                // Pass 1: no PDC. Passes 2 and 3: host advances the source by 37 frames.
+                int impulse = pos < cycle ? 100 : 63;
+                expected[i] = upstream.render((pos + i) % cycle == impulse ? .75f : 0.f);
+                buffer.setSample(0, i, expected[i]);
+            }
+            a.processBlock(buffer, midi);
+            for (int i = 0; i < block; ++i)
+                check(buffer.getSample(0, i) == expected[i], "pass-through");
+            if (pos == cycle + block) {
+                const auto head = a.playhead();
+                check(a.recorder.mark(), "mark while editor is closed");
+                check(marks(a.selected).front() == head, "recording marker matches live playhead");
+            }
+        }
+        a.recorder.stop();
+        auto path = a.selected;
+        auto info = inspect(path);
+        std::array<float, cycle * 3> samples;
+        readSamples(path, info, 0, samples.size(), samples.data());
+        check(info.frames == 3 * cycle && samples[137] == .75f && samples[cycle + 100] == .75f,
+              "latency insert placement");
+        check(recordedTimecodeOrigin(path, cycle) == 7200.25,
+              "host timecode origin is persisted with the recording");
+        auto marked = passage(path, marks(path).front(), false);
+        check(marked.range.first == cycle && marked.range.end == 2 * cycle, "pass alignment");
+        a.pin = marks(path).front();
+        a.range = marked.range;
+        check(path.filename().string().starts_with("Test_Project_Test bass_"),
+              "project and track in recording name");
+        {
+            std::unique_ptr<AudioProcessorEditor> shot(a.createEditor());
+            TextButton *prepare = nullptr;
+            for (auto *child : shot->getChildren())
+                if (auto *button = dynamic_cast<TextButton *>(child);
+                    button && button->getButtonText() == "Drag Audio into Project")
+                    prepare = button;
+            check(prepare && prepare->isEnabled(), "completed flag enables prepare");
+            prepare->onClick();
+            Component *overlay = nullptr;
+            for (auto *component : shot->getChildren())
+                for (auto *child : component->getChildren())
+                    if (child->getTitle() == "Drag selected waveform into project")
+                        overlay = child;
+            check(overlay && overlay->isVisible() && overlay->getMouseCursor() == MouseCursor::WaitCursor,
+                  "waveform in preparation mode");
+            for (int i = 0; i < 300 && overlay->getMouseCursor() != MouseCursor::DraggingHandCursor; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                Timer::callPendingTimersSynchronously();
+            }
+            check(overlay->getMouseCursor() == MouseCursor::DraggingHandCursor && overlay->getWidth() > 8,
+                  "waveform drag target ready");
+            auto materialized = fs::directory_iterator(path / "Exports")->path();
+            check(materialized.filename().string().starts_with("Test_Project_Test bass_"),
+                  "project WAV name");
+            check(fs::file_size(materialized) == 654 + cycle * 4, "ready drag has exact playable file");
+            std::ifstream waveFile(materialized, std::ios::binary);
+            waveFile.seekg(44 + 338);
+            uint64_t timestamp = 0;
+            waveFile.read(reinterpret_cast<char *>(&timestamp), 8);
+            check(timestamp == uint64_t(7200.25 * rate),
+                  "host timecode origin overrides the default on export");
+            if (argc == 2) {
+                auto image = shot->createComponentSnapshot(shot->getLocalBounds());
+                FileOutputStream out{File{String(argv[1])}};
+                out.setPosition(0);
+                out.truncate();
+                PNGImageFormat().writeImageToStream(image, out);
+            }
+            prepare->onClick();
+            check(!overlay->isVisible() && a.range.first == cycle && a.range.end == 2 * cycle,
+                  "return to range editing");
+            TextButton *markButton = nullptr, *stopButton = nullptr, *settingsButton = nullptr,
+                       *markersButton = nullptr, *playButton = nullptr;
+            Component *wave = nullptr;
+            for (auto *child : shot->getChildren()) {
+                if (child->getTitle() == "Waveform selection and overview")
+                    wave = child;
+                if (auto *button = dynamic_cast<TextButton *>(child)) {
+                    if (button->getTitle() == "Mark passage") markButton = button;
+                    if (button->getTitle() == "Stop") stopButton = button;
+                    if (button->getTitle() == "Play selection") playButton = button;
+                    if (button->getButtonText() == "Settings") settingsButton = button;
+                    if (button->getButtonText() == "Markers") markersButton = button;
+                }
+            }
+            check(markButton && stopButton && settingsButton && markersButton && playButton && wave,
+                  "playhead, marker and settings controls");
+            const auto savedPin = a.pin;
+            const auto savedRange = a.range;
+            AudioBuffer<float> transportProbe(1, 0);
+            clock.p.setIsPlaying(false);
+            a.processBlock(transportProbe, midi);
+            check(!a.isPreviewOnlyPlaying(), "stopped preview leaves Space to the host");
+            a.preview.play(path, info, marked.range, cycle + 123);
+            check(a.isPreviewOnlyPlaying(), "preview can use Space when host transport is stopped");
+            clock.p.setIsPlaying(true);
+            a.processBlock(transportProbe, midi);
+            check(!a.isPreviewOnlyPlaying(), "running host transport takes Space priority during preview");
+            clock.p.setIsPlaying(false);
+            a.processBlock(transportProbe, midi);
+            markButton->onClick();
+            check(marks(path).front() == cycle + 123 && a.preview.playing && !a.preview.paused &&
+                      a.range.first == savedRange.first && a.range.end == savedRange.end,
+                  "playback mark uses exact playhead without interrupting playback or selection");
+            AudioBuffer<float> audition(1, block);
+            for (int i = 0; i < 100 && a.playhead() == cycle + 123; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                audition.clear();
+                a.preview.mix(audition.getArrayOfWritePointers(), 1, block);
+            }
+            const auto audibleHead = a.playhead();
+            check(audibleHead > cycle + 123, "rendered preview advances playhead");
+            markButton->onClick();
+            check(marks(path).front() == audibleHead && a.preview.playing, "mark follows rendered playback");
+
+            a.preview.paused = true;
+            check(!a.isPreviewOnlyPlaying(), "paused preview leaves Space to the host");
+            a.preview.position = cycle + 257;
+            markButton->onClick();
+            check(marks(path).front() == cycle + 257 && a.preview.paused, "paused marker uses playhead");
+            if (Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+                const auto markerFrame = a.playhead();
+                const auto markerId = namedMarkers(path, 0).front().id;
+                auto chooseMarkerAction = [&](bool rename) {
+                    markersButton->onClick();
+                    auto *menu = Component::getCurrentlyModalComponent();
+                    check(menu && menu->getParentComponent() == shot.get(), "markers menu shares the editor view");
+                    menu->keyPressed(KeyPress(KeyPress::downKey));
+                    menu->keyPressed(KeyPress(KeyPress::rightKey));
+                    auto *actions = Component::getCurrentlyModalComponent();
+                    check(actions && actions != menu && actions->getParentComponent() == shot.get(),
+                          "marker submenu shares the editor view");
+                    if (rename)
+                        actions->keyPressed(KeyPress(KeyPress::downKey));
+                    actions->keyPressed(KeyPress(KeyPress::returnKey));
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                };
+                a.preview.stop();
+                a.range = {0, markerFrame - 1};
+                chooseMarkerAction(false);
+                check(a.playhead() == markerFrame, "marker menu jumps to the selected frame");
+                playButton->onClick();
+                check(a.preview.playing && a.playhead() == markerFrame,
+                      "play starts at the jumped marker outside the old selection");
+                a.range = savedRange;
+                chooseMarkerAction(true);
+                auto *renameDialog = dynamic_cast<AlertWindow *>(Component::getCurrentlyModalComponent());
+                check(renameDialog && renameDialog->getParentComponent() == shot.get(),
+                      "marker menu opens a rename dialog in the editor");
+                renameDialog->getTextEditor("name")->setText("Take to keep");
+                renameDialog->exitModalState(1);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                const auto renamed = namedMarkers(path, 0).front();
+                check(renamed.id == markerId && renamed.name == "Take to keep", "marker menu saves the new name");
+            }
+            stopButton->onClick();
+            check(a.playhead() == cycle + 257 && !a.preview.playing, "stop retains playhead");
+            const auto beforeDuplicate = marks(path);
+            markButton->onClick();
+            check(marks(path) == beforeDuplicate, "mark at an existing position adds no duplicate");
+            a.preview.position = 0;
+            markButton->onClick();
+            check(marks(path).front() == 0, "marker at tape start");
+            a.preview.position = info.frames;
+            markButton->onClick();
+            check(marks(path).front() == info.frames, "marker at tape end");
+            bool rejected = false;
+            try { saveMarker(path, info.frames + 1); } catch (...) { rejected = true; }
+            check(rejected && marks(path).front() == info.frames, "out-of-range marker rejected");
+            a.preview.position = cycle + 257;
+            markButton->onClick();
+            for (auto size : {juce::Point<int>(740, 480), juce::Point<int>(960, 600),
+                              juce::Point<int>(1280, 860)}) {
+                shot->setSize(size.x, size.y);
+                markButton->onClick(); // Refresh the centred viewport at each size.
+                const auto headImage = wave->createComponentSnapshot(wave->getLocalBounds());
+                check(headImage.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+                      "contrasting playhead remains centred at each window size");
+                for (auto *child : shot->getChildren())
+                    if (child->isVisible())
+                        check(shot->getLocalBounds().contains(child->getBounds()), "controls fit window");
+                if (argc == 2) {
+                    FileOutputStream out{File{String(argv[1]) + "." + String(size.x) + ".png"}};
+                    out.setPosition(0); out.truncate();
+                    PNGImageFormat().writeImageToStream(shot->createComponentSnapshot(shot->getLocalBounds(), true, 2.f), out);
+                }
+            }
+            a.preview.position = info.frames / 2;
+            markButton->onClick();
+            const auto rulerImage = wave->createComponentSnapshot(wave->getLocalBounds());
+            const int rulerY = rulerImage.getHeight() - 17;
+            int tickCount = 0;
+            for (int x = 0; x < rulerImage.getWidth(); ++x)
+                if (rulerImage.getPixelAt(x, rulerY) != sketch::ui::background)
+                    ++tickCount;
+            check(tickCount == 4, "40 ms overview draws four time ticks");
+            for (int tick = 1; tick <= 4; ++tick) {
+                const int x = std::min(rulerImage.getWidth() - 1,
+                                       roundToInt(tick * rulerImage.getWidth() / 4.0));
+                check(rulerImage.getPixelAt(x, rulerY) != sketch::ui::background,
+                      "overview time ticks are evenly spaced");
+            }
+            auto viewport = [&] {
+                const auto image = wave->createComponentSnapshot(wave->getLocalBounds());
+                int bestStart = 0, bestLength = 0, start = 0, length = 0;
+                for (int x = 0; x < image.getWidth(); ++x) {
+                    if (image.getPixelAt(x, image.getHeight() - 41) == sketch::ui::blue) {
+                        if (!length) start = x;
+                        if (++length > bestLength) { bestStart = start; bestLength = length; }
+                    } else length = 0;
+                }
+                check(bestLength > 5, "overview viewport border visible");
+                return Rectangle<int>(bestStart, 0, bestLength, 1);
+            };
+            auto mouse = [&](float x, float downX, bool dragged) {
+                const float y = float(wave->getHeight() - 30);
+                return MouseEvent(Desktop::getInstance().getMainMouseSource(), {x, y},
+                                  ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, wave, wave,
+                                  Time::getCurrentTime(), {downX, y}, Time::getCurrentTime(), 1, dragged);
+            };
+            auto gesture = [&](float start, float end) {
+                wave->mouseDown(mouse(start, start, false));
+                wave->mouseDrag(mouse(end, start, true));
+                wave->mouseUp(mouse(end, start, true));
+            };
+            const Frame overviewMarker = cycle + 257;
+            const int markerX = roundToInt(double(overviewMarker) * wave->getWidth() / info.frames);
+            check(rulerImage.getPixelAt(markerX, wave->getHeight() - 30) == sketch::ui::amber,
+                  "overview shows the marker at its full-tape position");
+            wave->mouseDown(mouse(float(markerX), float(markerX), false));
+            wave->mouseUp(mouse(float(markerX), float(markerX), false));
+            check(a.playhead() == overviewMarker, "clicking an overview marker jumps to its frame");
+            a.preview.position = info.frames / 2;
+            markButton->onClick();
+            const auto fullView = viewport();
+            const float rightGrip = float(fullView.getRight() - 2);
+            gesture(rightGrip, rightGrip - float(fullView.getWidth() / 2));
+            const auto initialView = viewport();
+            check(std::abs(initialView.getWidth() - fullView.getWidth() / 2) <= 2,
+                  "overview grip sets visible duration");
+            const auto initialHead = a.playhead();
+            a.range = {0, 50};
+            const auto initialRange = a.range;
+            const float grab = float(initialView.getX() + initialView.getWidth() / 3);
+            wave->mouseDown(mouse(grab, grab, false));
+            check(viewport() == initialView, "body grab does not jump to centre");
+            wave->mouseDrag(mouse(grab + 60, grab, true));
+            const auto moving = wave->createComponentSnapshot(wave->getLocalBounds());
+            check(moving.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+                  "playhead stays centred while dragging the overview box");
+            wave->mouseUp(mouse(grab + 60, grab, true));
+            const auto panned = viewport();
+            check(std::abs(panned.getX() - initialView.getX() - 60) <= 2 &&
+                      std::abs(panned.getWidth() - initialView.getWidth()) <= 2,
+                  "body drag pans without resizing");
+            const auto pannedHead = a.playhead();
+            check(pannedHead == initialHead + std::llround(60.0 * info.frames / wave->getWidth()) &&
+                      a.range.first == initialRange.first && a.range.end == initialRange.end,
+                  "overview pan cues the centre and preserves the audio selection");
+            playButton->onClick();
+            check(a.preview.playing && a.playhead() == pannedHead && viewport() == panned,
+                  "play starts at the overview centre outside the audio selection");
+            stopButton->onClick();
+            gesture(float(panned.getX() + 2), float(panned.getX() + 62));
+            const auto leftResized = viewport();
+            check(std::abs(leftResized.getX() - panned.getX() - 60) <= 2 &&
+                      std::abs(leftResized.getRight() - panned.getRight()) <= 2,
+                  "left grip resizes with right edge anchored");
+            gesture(float(leftResized.getRight() - 2), float(leftResized.getRight() - 62));
+            const auto rightResized = viewport();
+            check(std::abs(rightResized.getX() - leftResized.getX()) <= 2 &&
+                      std::abs(rightResized.getRight() - leftResized.getRight() + 60) <= 2,
+                  "right grip resizes with left edge anchored");
+            gesture(float(rightResized.getX() + 2), float(wave->getWidth() + 100));
+            const auto minimumView = viewport();
+            check(minimumView.getWidth() >= int(256.0 * wave->getWidth() / info.frames) - 2,
+                  "crossing grips clamps to usable minimum width");
+            gesture(float(minimumView.getCentreX()), -1000.f);
+            check(viewport().getX() == 0, "pan clamps at tape start");
+            const auto atStart = viewport();
+            gesture(float(atStart.getCentreX()), float(wave->getWidth() + 1000));
+            check(std::abs(viewport().getRight() - wave->getWidth()) <= 1, "pan clamps at tape end");
+            a.preview.play(path, info, marked.range, cycle + 123);
+            const auto playingHead = a.playhead();
+            const auto atEnd = viewport();
+            gesture(float(atEnd.getCentreX()), float(atEnd.getCentreX() - 100));
+            check(a.preview.playing && a.playhead() != playingHead,
+                  "overview navigation re-cues active playback at the new centre");
+            markButton->onClick();
+            const auto browsed = viewport();
+            markButton->onClick();
+            check(viewport() == browsed, "playback refresh retains manual viewport");
+            stopButton->onClick();
+            const auto followed = wave->createComponentSnapshot(wave->getLocalBounds());
+            check(followed.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+                  "stopping playback restores centred following");
+            a.preview.stop();
+            settingsButton->onClick();
+            check(!wave->isVisible(), "settings hides tape controls");
+            bool foundFolder = false, foundOrigin = false;
+            for (auto *parent : shot->getChildren())
+                if (parent->isVisible())
+                    for (auto *child : parent->getChildren())
+                        if (auto *button = dynamic_cast<TextButton *>(child); button && child->isVisible()) {
+                            foundFolder |= button->getButtonText() == "Choose Folder...";
+                            foundOrigin |= button->getButtonText().startsWith("Default start");
+                        }
+            check(foundFolder && foundOrigin, "folder and default start on settings page");
+            if (argc == 2) {
+                shot->setSize(740, 480);
+                FileOutputStream out{File{String(argv[1]) + ".settings.png"}};
+                out.setPosition(0); out.truncate();
+                PNGImageFormat().writeImageToStream(shot->createComponentSnapshot(shot->getLocalBounds(), true, 2.f), out);
+            }
+            settingsButton->onClick();
+            check(wave->isVisible(), "settings returns to tape");
+            TextButton *libraryButton = nullptr;
+            for (auto *child : shot->getChildren())
+                if (auto *button = dynamic_cast<TextButton *>(child);
+                    button && button->getButtonText() == "Stored Recordings")
+                    libraryButton = button;
+            check(libraryButton, "stored recordings button");
+            libraryButton->onClick();
+            auto *library = Component::getCurrentlyModalComponent();
+            TableListBox *table = nullptr;
+            if (library)
+                for (auto *child : library->getChildren())
+                    if (auto *list = dynamic_cast<TableListBox *>(child))
+                        table = list;
+            check(table && table->getNumRows() == 1, "stored recording appears in the table");
+            auto &header = table->getHeader();
+            check(header.getNumColumns(true) == 3 && header.getColumnName(1) == "Project" &&
+                      header.getColumnName(2) == "Track" && header.getColumnName(3) == "Date",
+                  "recording table shows three metadata columns");
+            table->getTableListBoxModel()->sortOrderChanged(2, true);
+            table->getTableListBoxModel()->returnKeyPressed(0);
+            check(a.selected == path && a.pin == -1 && a.range.end == 0 && !library->isVisible(),
+                  "choosing a table row loads the original recording path and clears the selection");
+            a.preview.stop();
+            a.pin = savedPin;
+            a.range = savedRange;
+
+        }
+        if (testMidi) {
+            String sourceId;
+            for (const auto &device : MidiInput::getAvailableDevices())
+                if (device.name.contains("Sketch Tape marker test"))
+                    sourceId = device.identifier;
+            if (sourceId.isEmpty()) {
+                std::cerr << "Core MIDI sources: " << MIDIGetNumberOfSources() << "\n";
+                for (const auto &device : MidiInput::getAvailableDevices())
+                    std::cerr << device.name << " (" << device.identifier << ")\n";
+            }
+            check(sourceId.isNotEmpty(), "virtual MIDI source appears in the input list");
+            auto send = [&](UInt32 word) {
+                MIDIEventList events{};
+                auto *packet = MIDIEventListInit(&events, kMIDIProtocol_1_0);
+                MIDIEventListAdd(&events, sizeof(events), packet, 0, 1, &word);
+                check(MIDIReceivedEventList(source, &events) == noErr, "send virtual MIDI message");
+            };
+            a.setMarkerMidiDevice(sourceId);
+            dispatch();
+            const auto beforeMidi = marks(path).size();
+            a.preview.position = 401;
+            send(0x20903c64); // Channel 1, notes 60 and 61.
+            send(0x20903d64);
+            send(0x20803c00);
+            dispatch();
+            check(marks(path).size() == beforeMidi + 1 && marks(path).front() == 401,
+                  "MIDI note-on with the editor closed adds one marker per location");
+            a.preview.position = 403;
+            send(0x20914864); // Channel 2, note 72.
+            dispatch();
+            check(marks(path).front() == 403, "any MIDI channel and pitch can trigger a marker");
+            a.setMarkerMidiDevice({});
+            dispatch();
+            a.preview.position = 405;
+            send(0x20903e64);
+            dispatch();
+            check(marks(path).front() == 403, "MIDI off blocks marker triggers");
+            MIDIClientDispose(midiClient);
+        }
+        a.markerSpace = false;
+        a.markerHotkey = KeyPress::createFromDescription("F8");
+        a.timecodeOrigin = 1800.5;
+        MemoryBlock state;
+        a.getStateInformation(state);
+        b.setStateInformation(state.getData(), int(state.getSize()));
+        check(!b.markerSpace && b.markerHotkey == a.markerHotkey && b.getMarkerMidiDevice().isEmpty() &&
+                  b.timecodeOrigin == 1800.5 && b.selected == a.selected && b.range.first == cycle &&
+                  b.pin == a.pin && b.settings.instanceId != a.settings.instanceId &&
+                  b.settings.sessionId == a.settings.sessionId && !b.recorder.busy() && !b.preview.playing &&
+                  state.getSize() < 4096,
+              "restore and duplicate state");
+        b.setPlayConfigDetails(1, 1, rate, block);
+        b.prepareToPlay(rate, block);
+        b.toggleCapture();
+        a.toggleCapture();
+        check(b.recorder.folder() != a.recorder.folder(), "independent active files");
+        a.setPlayHead(&clock);
+        a.preview.loop = false;
+        a.preview.gain = 1;
+        a.preview.play(path, info, marked.range);
+        float peak = 0;
+        for (int j = 0; j < 100 && a.preview.playing; ++j) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            buffer.clear();
+            a.processBlock(buffer, midi);
+            peak = std::max(peak, buffer.getMagnitude(0, block));
+        }
+        check(peak == .75f, "audition reached output");
+        a.releaseResources();
+        info = inspect(a.selected);
+        std::vector<float> silence(info.frames);
+        readSamples(a.selected, info, 0, (int)info.frames, silence.data());
+        check(std::all_of(silence.begin(), silence.end(), [](float f) { return f == 0; }),
+              "preview was captured internally");
+        b.prepareToPlay(44100, block);
+        check(!b.recorder.busy(), "format change finalizes");
+        a.setPlayHead(nullptr);
+        fs::remove_all(root);
+        std::cout << "PASS processor/editor lifecycle, offline/bypass, closed editor, mono pass-through, "
+                     "latency insert (137 without PDC, 100 with simulated 37-frame PDC), no preview "
+                     "recapture, ready drag file, state restore, duplicate IDs/files, rate change, exact playback/paused/stopped "
+                     "markers, centred playhead, recording modes, settings page, overview pan/resize and cursor isolation\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}

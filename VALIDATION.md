@@ -1,0 +1,67 @@
+# Verification record
+
+Local run on November 6, 2026. The machine reported arm64, macOS 27.2, Logic Pro 13.0, GarageBand 10.4.14 and Xcode 26.0.1. The global developer path still points to Command Line Tools.
+
+| Check | Observed result |
+|---|---|
+| Release build and signature | JUCE 9.0.5, CMake 3.31.8 and the Xcode clang/SDK built the AUv2 component. `lipo -archs` reported arm64. Ad hoc signature passed strict verification. [Build log](logs/final-build.log) |
+| Apple AU validation | `auval -v aufx SkTp SkAu` ended with **AU VALIDATION SUCCEEDED**. Explicit channel capabilities were [1,1] and [2,2]. Mono render, stereo render, buffer slicing, rate changes and connection semantics passed. [Validator log](logs/auval.log) |
+| Native AU host | Apple's AudioComponent API instantiated the installed AU, opened its 820 × 520 Cocoa view, accepted a context name and rename, and rendered 100 mono buffers sample-for-sample. The AU queried 100 beat and 100 transport callbacks. This checks the host property bridge. Logic’s choice of context name still needs verification. [Native probe](logs/au-host.log) |
+| Automated suites | All four CTest suites passed. They cover input preservation, repeated marks, an in-buffer wrap, a partial final pass, cap disarming, offline/bypass exclusion, committed snapshots, overrun, reserve, failed checkpoint, restore/duplicate isolation and recovery after process exit. [Verbose results](logs/ctest.log) |
+| Processor integration | The real processor captured with its editor destroyed. A simulated upstream 37-frame delay put the impulse at frame 137 with no compensation, and at frame 100 when the source was scheduled 37 frames early. Preview reached the output while a concurrent second capture recorded silence. State restore left recording and preview stopped. A sample-rate change finalized the new tape. [Processor log](logs/processor.log) |
+| Large-file test | Wrote **4,295,032,900 bytes** of actual CAF data including its header. Apple Core Audio read the expected sample beyond 4 GiB. A tail WAV and full RF64 export retained the expected data and length. Sampled resident memory grew about 5 MiB during this run. [Long-write log](logs/long-caf.log) |
+| Paced engine soak | 120 seconds at 48 kHz stereo, 5,760,000 captured frames and 24 flags. The writer reported no error. [Soak log](logs/soak.log) |
+| Editor inspection | Captured and inspected the real processor editor with a selected pass and two-channel controls shared across layouts. [Editor snapshot](logs/editor.png) |
+
+**Host availability.** Logic was running with an existing project containing unsaved changes. Creating a disposable project brought up its save/discard dialog. Cancel was requested, and subsequent accessibility calls timed out before the resulting window state could be confirmed. No save, discard or restart was requested. GarageBand reached “Updating information about Audio Unit plug-ins”, then its accessibility connection timed out. Insertion and playback in these two applications remain unverified.
+
+## Sketch Tape 0.2.0
+
+The user subsequently confirmed that Sketch Tape was functioning in Logic and supplied screenshots of the original waveform and audition controls. For the update, Apple’s validator reported manufacturer **MKP Works**, version **0.2.0**, and a successful validation. The native AU probe opened the 900 × 550 editor, queried transport and rendered unchanged audio. All four automated suites passed. The engine checks include project sample positions across in-buffer cycle wraps, looping from a seek position, pause/resume and switching to one-pass playback at the next selection boundary. In-project verification of the revised UI is still pending. [Validator](logs/revision-auval.log) · [Native host](logs/revision-au-host.log) · [Tests](logs/revision-tests.log) · [Updated editor](logs/editor-0.2.png)
+
+## Sketch Tape 0.3.0
+
+The user confirmed the prior version could drag WAV files from its button into Logic. The revised processor test starts capture using the transport Record button, verifies project and track names on both the recording and exported WAV, and checks the waveform overlay transitions from preparing to ready and back to editing with its selection preserved. All four suites passed. Apple validated the installed MKP Works component and the native host opened its editor. Dropping from the new waveform surface into Logic remains a manual check. [Tests](logs/0.3-tests.log) · [Apple validation](logs/0.3-auval.log) · [Native host](logs/0.3-au-host.log) · [Drag mode](logs/editor-0.3.png)
+
+## Reproduce the automated checks
+
+Run the build and CTest commands in the README. The long test creates a unique temporary folder and needs roughly 9 GB free for simultaneous CAF and RF64 files. It removes its own test data on success. Run `./build/soak 120` for the wall-clock engine check. The same harness accepts `3600` for a one-hour paced engine run. Rerun `./build/au_host` and `auval -v aufx SkTp SkAu` after installing the current component.
+
+## Remaining Logic acceptance checks
+
+Use a disposable 48 kHz project. The fixture generator `python3 scripts/alignment-fixture.py` writes `build/alignment-120bpm.wav`, a two-bar mono file at 120 BPM in 4/4. The first impulse is 12,000 samples after its beginning. The file contains exactly 192,000 frames.
+
+1. Insert **MKP Works → Sketch Tape** on a mono audio track. Rename the track before and after arming. Check the editor name, the stable recording folder name and the initial label in the manifest. Repeat on a stereo bus. Check Layout and the MARK target at minimum editor size.
+2. Place the fixture at bar 5 and set the cycle locators to bars 5 and 7. Set the tempo to 120, use Keep Project Tempo and disable Flex or automatic stretching for the fixture. Arm Follow Transport and start playback. Mark midway through the second pass. Check Pending, then a complete pass beginning at PPQ 16. Close the editor for two passes and reopen it. Check elapsed audio, subsequent flags and a partial pass on stopping mid-cycle.
+3. While capture continues, prepare the completed flag and drag its ready file to a fresh track at bar 5. Also use Save Selection. Check 192,000 frames, 12,000 frames of leading silence and sample offsets 12,000, 60,000, 132,000 and 180,000. At unity gain and matching pan/routing, invert one copy and sum to check cancellation. Record the actual region start after a free drag separately from placement on the locator.
+4. Insert a latency-reporting processor before Sketch Tape, such as a look-ahead limiter configured below threshold so its gain stays at unity. Record its reported latency, host buffer size, Low Latency Monitoring setting and PDC setting. Repeat with PDC Off and All, measuring the captured impulse position against the same source fixture and the rendered post-insert reference. Repeat with the latency insert after Sketch Tape to isolate the tap position. Report the measured delta in samples for each configuration. [Logic audio compensation settings](https://support.apple.com/en-ge/guide/logicpro/lgcp0ed343a9/mac)
+5. With a guitar input selected, compare manual capture during playback, stopped transport with input monitoring on/off, bypass, track freeze and an offline bounce. Check whether callbacks continue in each case. Follow Transport should append after a stop/start gap. An offline bounce should add zero captured frames. Compare input sound with the AU bypassed, then audition a pass and verify that ongoing internal capture contains only insert input.
+6. Enable Space to mark, focus the editor, hold space and release. Check the flag count and whether Logic consumes the key. Repeat with a text field and with focus returned to the Tracks area. Record actual host transport behavior.
+7. Save and reopen the disposable project. Check references, flags and selection with capture and audition stopped. Duplicate the insert, capture both and inspect their distinct folders and IDs. Move a copied tape folder, relink it, and check preview and export. Import a prepared WAV, save and reopen the project, and verify the region still finds its file.
+8. For GarageBand, insert the AU in a disposable mono track and stereo project, render audio, open its editor, record, stop and export. Record which musical context fields the host supplies.
+
+## One-hour Logic soak
+
+Use the fixture on a cycling track, a fixed buffer size and a destination with several GB free. Use the 60-minute cap, arm Follow Transport, and note initial disk space. Keep the editor closed for at least 15 minutes. Mark once early and once late, export an earlier pass while capture continues, and include a transport pause. Accumulate 60 minutes of **captured** audio. Confirm 172,800,000 frames at 48 kHz, a finalized manifest, no overrun/error, readable beginning and end, a strictly increasing recording timeline, and a disarmed AU on the next play. Record peak host memory/CPU, disk growth, file size, gap events and measured alignment. This host soak remains pending.
+
+## Sketch Tape 0.4.0
+
+The release build produced the arm64 AUv2 and macOS 14+ background capture app. Both passed strict ad hoc signature checks. The installed AU and Logic project were left alone. The test host loaded the **built** AU by registering its factory within the test process, opened the 960 × 600 Cocoa editor, queried 100 host beat/transport callbacks, and rendered mono input unchanged. Apple’s validator for the registered 0.4 component and insertion in Logic still require installation and a host check.
+
+- The five CTest suites cover the existing engine, >4 GiB CAF/RF64, processor and editor, crash recovery, and the new marker/edit store. Marker checks cover 4/4, 3/4 and 6/8, tempo/meter changes, unavailable/stopped host context, loop-independent positions, clamping, pause/resume boundaries, scheduled resolution and cancellation, redo invalidation, legacy-name overlay, and persistent media attachments. See [test results](logs/multimedia-tests.log).
+- A paced two-minute engine run captured 5,760,000 stereo frames and 24 flags with no recording error. See [soak](logs/multimedia-soak.log).
+- The capture app launched in the user session against an isolated command spool. The optional integration test generated its own audio and two source clips. Picture-in-picture and side-by-side exports were each playable and 4 seconds long, with a 1.5001-second audio onset, the expected flash and camera pixels, black where no video covered the audio, and a cut across the simulated one-second audio pause. The test also verified missing video is reported. This verifies the export timeline with synthetic timestamps. See [capture/export](logs/multimedia-capture-test.log).
+- Editor screenshots were rendered from the real processor for small, default and wide layouts, and for the [expanded capture panel](logs/multimedia-editor.capture.png). See [native AU](logs/multimedia-native-au.log) and [build](logs/multimedia-build.log).
+
+Reproduce the optional app test with `python3 tests/CaptureIntegration.py 'build/Sketch Tape Capture.app'` in a normal logged-in macOS session with ffmpeg and ffprobe installed. The test does not access the camera, screen, or any recordings. The sandbox used for development can block AppKit registration and process-local AU registration; the two GUI/native checks ran in the user session.
+
+### Live checks still needed
+
+Use a disposable Logic project and the [workflow guide](docs/capture-and-ideas.md):
+
+1. Load the rebuilt AU in Logic, record in Free Record while Logic is stopped and monitored, and repeat with Follow Transport and a looping tempo change. At 120 BPM in 4/4, press **MARK -10** at 60 seconds and confirm the 40-second flag and preview. Schedule **MARK +2**, wait for it to resolve, and verify undo/redo, then repeat with Stop before the target. Reopen the tape and check its flags and Idea links.
+2. Try a fixed region on each display, including differing scales and a negative screen origin. Resize, lock and hide the outline. Verify the outline is excluded, the saved effect is legible, the green ruler diamond opens the image, and disconnecting the selected display reports a failure. Also try a selected floating plugin window, then minimize and close it.
+3. Record camera-only, desktop-only, and both. Try built-in, USB and Continuity Camera where available. Collapse the panel while recording. Deny screen and camera permissions separately and confirm audio still works. Disconnect a device or terminate the test helper during a disposable audio recording and confirm the recorder keeps writing.
+4. Record simultaneous flashes and clicks at the beginning and end of a 30-minute session. Check offsets and drift in the exported file, and compare live review after scrubbing, looping or resuming. Check export cancellation and disk-full behavior using a disposable volume.
+
+This release does not establish live camera or screen behavior, multi-monitor accuracy, hardware latency, or long-session A/V drift in Logic. Review sync is an AVPlayer follower with periodic corrections. Optional rolling video, OCR/Accessibility extraction, linked presets and automatic plugin state restoration are not included. Video uses a fixed 1080p export preset and fixed PiP placement; source resolution is capped or negotiated. The ad hoc builds are for local use, with Developer ID signing and notarization still needed for public distribution.

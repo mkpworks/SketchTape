@@ -3,6 +3,7 @@
 #include <cstdio>
 namespace sketch {
 void journalFlag(const Path &, Frame, Timing, int hostOffset);
+void trashRecording(const Path &);
 class Storage {
   public:
     Storage(const Path &, const Settings &);

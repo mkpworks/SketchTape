@@ -2,10 +2,12 @@
 #include "MusicalMap.h"
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -81,6 +83,32 @@ bool same(double a, double b) {
     return a == b || (std::isnan(a) && std::isnan(b));
 }
 } // namespace
+void trashRecording(const Path &path) {
+    // Match the capture agent's shared directory lock, including for older tapes.
+    struct Handle {
+        int fd;
+        ~Handle() { if (fd >= 0) close(fd); }
+    };
+    const Handle folder{open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    check(folder.fd >= 0, "Recording folder is unavailable.");
+    check(flock(folder.fd, LOCK_EX | LOCK_NB) == 0, "This recording is in use by Sketch Tape Capture.");
+    const Handle writer{openat(folder.fd, "active-v1.lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    if (writer.fd >= 0)
+        check(flock(writer.fd, LOCK_EX | LOCK_NB) == 0, "Stop this recording in its Sketch Tape instance first.");
+    else
+        check(errno == ENOENT, "The recording lock is unavailable.");
+    struct stat metadata{}, opened{}, current{};
+    check(fstatat(folder.fd, "recording.json", &metadata, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(metadata.st_mode)
+              && fstat(folder.fd, &opened) == 0 && lstat(path.c_str(), &current) == 0
+              && opened.st_dev == current.st_dev && opened.st_ino == current.st_ino,
+          "The recording folder has changed or is missing.");
+    @autoreleasepool {
+        NSError *error = nil;
+        if (![[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:str(path.string())]
+                                           resultingItemURL:nil error:&error])
+            throw std::runtime_error("Could not move recording to Trash. " + utf(error.localizedDescription));
+    }
+}
 void journalFlag(const Path &path, Frame frame, Timing t, int hostOffset) {
     @autoreleasepool {
         auto f = file(path / "flags.jsonl", "ab");

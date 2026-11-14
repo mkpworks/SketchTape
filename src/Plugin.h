@@ -23,6 +23,7 @@ class Tape final : public juce::AudioProcessor, private juce::Timer {
     void toggleCapture();
     void toggleRecording();
     void newRecording();
+    void trashRecording(const sketch::Path &);
     bool recordingEngaged() const { return recorder.busy() && !recorder.isPaused(); }
     std::optional<sketch::Frame> addMarker();
     std::optional<sketch::MarkResult> addShiftedMarker(int measures);

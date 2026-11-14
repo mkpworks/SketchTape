@@ -65,10 +65,15 @@ struct ClockPoint {
 struct Session {
     let url: URL
     let id: String
+    private let lease: FileHandle
     var assets: URL { url.appendingPathComponent("Media", isDirectory: true) }
     init(url: URL, id: String) throws {
         self.url = url
         self.id = id
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw CaptureError("This tape is no longer available.") }
+        lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw CaptureError("This tape is being deleted.") }
         guard UUID(uuidString: id) != nil, try manifest()["recording"] as? String == id else {
             throw CaptureError("This tape could not be identified.")
         }

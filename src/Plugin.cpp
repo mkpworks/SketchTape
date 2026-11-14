@@ -1,4 +1,5 @@
 #include "Plugin.h"
+#include "Storage.h"
 using namespace juce;
 using namespace sketch;
 struct Tape::MidiMarkerDispatch : MidiInputCallback, std::enable_shared_from_this<MidiMarkerDispatch> {
@@ -111,6 +112,25 @@ void Tape::newRecording() {
     std::lock_guard lock(controls);
     stopRecorder();
     toggleCapture();
+}
+void Tape::trashRecording(const sketch::Path &path) {
+    std::lock_guard lock(controls);
+    std::error_code ec;
+    if (recorder.busy() && std::filesystem::equivalent(path, recorder.folder(), ec)) {
+        if (recordingEngaged())
+            throw std::runtime_error("Stop this recording before deleting it.");
+        stopRecorder();
+    }
+    const bool deletingSelected = path == selected || std::filesystem::equivalent(path, selected, ec);
+    sketch::trashRecording(path);
+    if (deletingSelected) {
+        preview.stop();
+        preview.readFailed = false;
+        selected.clear();
+        range = {};
+        pin = -1;
+        markerError.clear();
+    }
 }
 void Tape::toggleCapture() {
     std::lock_guard lock(controls);

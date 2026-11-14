@@ -240,8 +240,8 @@ void CapturePanel::tick() {
             image.setVisible(file.existsAsFile());
         } else if (!displayMedia) image.setVisible(false);
     }
-    if (!isVisible()) return;
     if (displayMedia && t.selected != mediaTape) clearMedia();
+    if (!isVisible()) return;
     if (videoMode) { syncVideo(); repaint(); }
     start.setButtonText(isRecording ? "Stop Video" : "Start Video");
     start.setEnabled(isRecording || (requestId.isEmpty() && t.recordingEngaged() && t.recorder.committed() > 0 &&

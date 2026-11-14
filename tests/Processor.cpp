@@ -2,9 +2,12 @@
 #include "Theme.h"
 #include <CoreFoundation/CFRunLoop.h>
 #include <CoreMIDI/MIDIServices.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <sys/file.h>
+#include <unistd.h>
 using namespace sketch;
 using namespace juce;
 namespace fs = std::filesystem;
@@ -87,21 +90,42 @@ int main(int argc, char **argv) {
                   "rearming appends to the same follow tape");
             {
                 std::unique_ptr<AudioProcessorEditor> ui(tape.createEditor());
-                TextButton *action = nullptr, *play = nullptr;
+                TextButton *action = nullptr, *play = nullptr, *trash = nullptr;
                 for (auto *child : ui->getChildren()) {
                     if (auto *button = dynamic_cast<TextButton *>(child)) {
                         if (button->getTitle() == "Recording action") action = button;
                         if (button->getTitle() == "Play selection") play = button;
+                        if (button->getTitle() == "Delete recording") trash = button;
                     }
                 }
                 check(action && action->getButtonText() == "Disarm Recording", "large follow disarm action");
                 check(play && !play->isVisible() && !play->isEnabled(), "playback transport hides while armed");
+                check(trash && !trash->isVisible(), "trash is hidden while armed");
                 if (argc == 2) {
                     FileOutputStream out{File{String(argv[1]) + ".armed.png"}};
                     PNGImageFormat().writeImageToStream(ui->createComponentSnapshot(ui->getLocalBounds()), out);
                 }
                 action->onClick();
                 check(action->getButtonText() == "Arm" && !tape.recordingEngaged(), "large action disarms and returns to Arm");
+                check(trash->isVisible() && trash->isEnabled(), "trash is available for a paused, resumable tape");
+                const auto safetyCheck = [&](const char *error) {
+                    try {
+                        tape.trashRecording(following);
+                    } catch (const std::exception &e) {
+                        check(String(e.what()).contains(error) && fs::exists(following) && tape.selected == following,
+                              "blocked deletion keeps the recording and selection");
+                        return;
+                    }
+                    throw std::runtime_error("Deletion should have been blocked");
+                };
+                tape.toggleRecording();
+                safetyCheck("Stop this recording");
+                tape.toggleRecording();
+                const int lease = open(following.c_str(), O_RDONLY | O_DIRECTORY);
+                check(lease >= 0 && flock(lease, LOCK_SH | LOCK_NB) == 0, "simulate a capture agent using the tape");
+                safetyCheck("in use by Sketch Tape Capture");
+                close(lease);
+                check(!tape.recorder.busy() && inspect(following).frames == 128, "deleting a paused tape finalizes its writer");
             }
             tape.releaseResources();
             tape.setPlayHead(nullptr);
@@ -507,9 +531,26 @@ int main(int argc, char **argv) {
                         table = list;
             check(table && table->getNumRows() == 1, "stored recording appears in the table");
             auto &header = table->getHeader();
-            check(header.getNumColumns(true) == 4 && header.getColumnName(1) == "Project" &&
-                      header.getColumnName(2) == "Track" && header.getColumnName(3) == "Date" && header.getColumnName(4) == "Duration",
-                  "recording table shows duration alongside metadata");
+            check(header.getNumColumns(true) == 5 && header.getColumnName(1) == "Project" &&
+                      header.getColumnName(2) == "Track" && header.getColumnName(3) == "Date" &&
+                      header.getColumnName(4) == "Duration" && header.getColumnName(5) == "Delete",
+                  "recording table shows metadata and a per-recording delete action");
+            check(dynamic_cast<TextButton *>(table->getCellComponent(5, 0)), "stored recording has a clickable trash icon");
+            for (auto *child : library->getChildren())
+                if (auto *button = dynamic_cast<TextButton *>(child); button && button->getButtonText() == "Settings")
+                    button->onClick();
+            check(!library->isVisible() && settingsButton->getButtonText() == "Back to Recordings",
+                  "the recordings browser can open settings");
+            bool foundDeletePreference = false;
+            for (auto *parent : shot->getChildren())
+                if (parent->isVisible())
+                    for (auto *child : parent->getChildren())
+                        if (auto *button = dynamic_cast<ToggleButton *>(child);
+                            button && button->getButtonText() == "Don't ask before deleting recordings")
+                            foundDeletePreference = button->isVisible() && !button->getBounds().isEmpty();
+            check(foundDeletePreference, "deletion preference is visible in settings");
+            settingsButton->onClick();
+            check(library->isVisible(), "closing settings returns to the recordings browser");
             table->getTableListBoxModel()->sortOrderChanged(4, false);
             if (argc == 2) {
                 FileOutputStream out{File{String(argv[1]) + ".library.png"}};

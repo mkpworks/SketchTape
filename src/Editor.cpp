@@ -647,7 +647,40 @@ class SettingsPage final : public Component {
   public:
     void paint(Graphics &g) override { g.fillAll(background); }
 };
+PropertiesFile::Options recordingPreferences() {
+    PropertiesFile::Options options;
+    options.applicationName = "Sketch Tape";
+    options.filenameSuffix = "settings";
+    options.osxLibrarySubFolder = "Application Support/Sketch Tape";
+    options.millisecondsBeforeSaving = -1;
+    return options;
+}
+constexpr auto skipDeleteConfirmation = "skipRecordingDeleteConfirmation";
+
+class TrashButton final : public TextButton {
+  public:
+    TrashButton() : TextButton("Delete Recording") {
+        setTitle("Delete recording");
+        setTooltip("Move recording to Trash");
+    }
+    void paintButton(Graphics &g, bool over, bool down) override {
+        getLookAndFeel().drawButtonBackground(g, *this, findColour(buttonColourId), over, down);
+        const auto x = getWidth() / 2.f, y = getHeight() / 2.f;
+        g.setColour(!isEnabled() ? muted.withAlpha(.45f) : over || down ? red : ink);
+        g.drawHorizontalLine(int(y - 5), x - 7, x + 7);
+        g.drawHorizontalLine(int(y - 7), x - 3, x + 3);
+        juce::Path bin;
+        bin.startNewSubPath(x - 5.5f, y - 3);
+        bin.lineTo(x - 4.5f, y + 7);
+        bin.lineTo(x + 4.5f, y + 7);
+        bin.lineTo(x + 5.5f, y - 3);
+        g.strokePath(bin, PathStrokeType(1.3f));
+        g.drawVerticalLine(int(x), y - 2, y + 4);
+    }
+};
+
 class RecordingsTable final : public Component, private TableListBoxModel {
+    static constexpr int deleteColumn = 5;
     struct Row {
         sketch::Path path;
         String project, track, date, duration;
@@ -662,21 +695,37 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     bool shelfMode = false;
     sketch::Path current;
     TableListBox table{"Stored Recordings", this};
-    TextButton finder{"Open in Finder"}, closeButton{"Close"};
-    Label heading, empty;
+    TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Close"};
+    Label heading, empty, error;
 
     int getNumRows() override { return int(rows.size()); }
     void paintRowBackground(Graphics &g, int row, int, int, bool selected) override {
         g.fillAll(selected ? hover : row % 2 ? panel : background);
     }
     void paintCell(Graphics &g, int row, int column, int width, int height, bool) override {
-        if (!isPositiveAndBelow(row, getNumRows()))
+        if (column == deleteColumn || !isPositiveAndBelow(row, getNumRows()))
             return;
         const auto &item = rows[size_t(row)];
         const auto &text = column == 1 ? item.project : column == 2 ? item.track : column == 3 ? item.date : item.duration;
         g.setColour(item.path == current ? mint : ink);
         g.setFont(FontOptions(fontSize));
         g.drawFittedText(text, 8, 0, width - 16, height, Justification::centredLeft, 1);
+    }
+    Component *refreshComponentForCell(int row, int column, bool, Component *existing) override {
+        if (column != deleteColumn || !isPositiveAndBelow(row, getNumRows())) {
+            delete existing;
+            return nullptr;
+        }
+        auto *button = existing ? static_cast<TrashButton *>(existing) : new TrashButton;
+        const auto &item = rows[size_t(row)];
+        button->setTitle("Delete recording: " + item.project + " / " + item.track + " / " + item.date);
+        button->onClick = [this, path = item.path, description = item.project + " / " + item.track + " / " + item.date] {
+            MessageManager::callAsync([safe = SafePointer<RecordingsTable>(this), path, description] {
+                if (safe && safe->isVisible() && !safe->shelfMode)
+                    safe->onDelete(path, description);
+            });
+        };
+        return button;
     }
     void sortOrderChanged(int column, bool forwards) override {
         std::sort(rows.begin(), rows.end(), [=](const Row &a, const Row &b) {
@@ -702,8 +751,8 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         dismiss();
         if (item.idea) onIdea(item.path, *item.idea); else onSelect(item.path);
     }
-    void cellClicked(int row, int, const MouseEvent &event) override {
-        if (!event.mods.isPopupMenu())
+    void cellClicked(int row, int column, const MouseEvent &event) override {
+        if (column != deleteColumn && !event.mods.isPopupMenu())
             activateRow(row);
     }
     void returnKeyPressed(int row) override { activateRow(row); }
@@ -717,7 +766,8 @@ class RecordingsTable final : public Component, private TableListBoxModel {
 
   public:
     std::function<void(const sketch::Path &)> onSelect;
-    std::function<void()> onFinder;
+    std::function<void(const sketch::Path &, const String &)> onDelete;
+    std::function<void()> onFinder, onSettings;
     std::function<void(const sketch::Path &, const Idea &)> onIdea;
     void filter() {
         rows.clear();
@@ -735,10 +785,14 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         addAndMakeVisible(heading);
         addAndMakeVisible(table);
         addAndMakeVisible(finder);
+        addAndMakeVisible(preferences);
         addAndMakeVisible(closeButton);
         addChildComponent(empty);
         addChildComponent(search);
         addChildComponent(favorites);
+        addChildComponent(error);
+        error.setColour(Label::textColourId, red);
+        error.setFont(FontOptions(fontSize));
         search.setTextToShowWhenEmpty("Search titles, tags, projects, tracks and capture sources", muted);
         search.onTextChange = [this] { filter(); };
         favorites.onClick = [this] { filter(); };
@@ -754,19 +808,24 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         header.addColumn("Track", 2, 135);
         header.addColumn("Date", 3, 185);
         header.addColumn("Duration", 4, 90);
+        header.addColumn("Delete", deleteColumn, 55, 55, 55, TableHeaderComponent::visible);
         header.setStretchToFitActive(true);
         header.setSortColumnId(3, false);
         finder.onClick = [this] { dismiss(); onFinder(); };
+        preferences.onClick = [this] { dismiss(); onSettings(); };
         closeButton.onClick = [this] { dismiss(); };
         setAlwaysOnTop(true);
     }
     void open(const sketch::Path &root, const sketch::Path &selected, bool ideas = false) {
         current = selected;
         shelfMode = ideas;
+        showError({});
         heading.setText(ideas ? "Infinity Shelf" : "Stored Recordings", dontSendNotification);
         search.setVisible(ideas);
         favorites.setVisible(ideas);
+        preferences.setVisible(!ideas);
         auto &header = table.getHeader();
+        header.setColumnVisible(deleteColumn, !ideas);
         header.setColumnName(1, ideas ? "Idea" : "Project");
         header.setColumnName(2, ideas ? "Project / Track" : "Track");
         allRows.clear();
@@ -839,6 +898,18 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         setVisible(false);
         exitModalState(0);
     }
+    void recordingDeleted(const sketch::Path &path, const sketch::Path &selected) {
+        current = selected;
+        std::erase_if(allRows, [&](const Row &row) { return row.path == path; });
+        showError({});
+        filter();
+    }
+    void showError(const String &message) {
+        error.setText(message, dontSendNotification);
+        error.setTooltip(message);
+        error.setVisible(message.isNotEmpty());
+        resized();
+    }
     void paint(Graphics &g) override {
         g.fillAll(panel);
         g.setColour(border);
@@ -850,6 +921,10 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         closeButton.setBounds(top.removeFromRight(72));
         top.removeFromRight(8);
         finder.setBounds(top.removeFromRight(126));
+        if (!shelfMode) {
+            top.removeFromRight(8);
+            preferences.setBounds(top.removeFromRight(82));
+        }
         heading.setBounds(top);
         area.removeFromTop(8);
         if (shelfMode) {
@@ -858,6 +933,8 @@ class RecordingsTable final : public Component, private TableListBoxModel {
             search.setBounds(filters.reduced(3));
             area.removeFromTop(8);
         }
+        if (error.isVisible())
+            error.setBounds(area.removeFromBottom(28));
         table.setBounds(area);
         empty.setBounds(area.withTrimmedTop(table.getHeaderHeight()));
     }
@@ -883,18 +960,23 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TextButton folder{"Folder..."}, open{"Stored Recordings"}, save{"Save Selection"};
     TextButton drag{"Drag Audio into Project"}, timecode{"Default start 01:00:00"};
     TextButton freeRecord{"Free Record"}, captureAction{"Arm"}, newRecording{"New Recording"};
+    TrashButton trash;
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
     std::unique_ptr<AlertWindow> markerDialog;
+    ToggleButton dontAskAgain{"Don't ask me again"};
+    std::unique_ptr<AlertWindow> deleteDialog;
     SettingsPage settingsPage;
     RecordingsTable recordings;
     Label settingsTitle, originTitle, originHelp, folderTitle, folderPath, lengthTitle, lengthHelp;
     Label triggersTitle;
     ToggleButton markerSpace{"Space in preview"};
+    ToggleButton dontAskDelete{"Don't ask before deleting recordings"};
     TextButton markerHotkey{String::fromUTF8("Assign hotkey…")}, clearHotkey{"Clear"};
     ComboBox markerMidi;
     Array<MidiDeviceInfo> midiDevices;
     bool learningHotkey = false;
     bool settingsOpen = false;
+    bool returnToRecordings = false;
     ComboBox selectionMode;
     TooltipWindow tooltips{this};
     TextEditor label, session, maximumLength;
@@ -1140,6 +1222,62 @@ class Editor final : public AudioProcessorEditor, private Timer {
     void invalidate() {
         wave.editMode();
         drag.setButtonText("Drag Audio into Project");
+    }
+    bool saveDeletePreference(bool skip) {
+        PropertiesFile preferences(recordingPreferences());
+        preferences.setValue(skipDeleteConfirmation, skip);
+        if (preferences.saveIfNeeded())
+            return true;
+        message = "Could not save the recording deletion preference.";
+        return false;
+    }
+    void deleteRecording(const sketch::Path &path, bool skipNextTime = false) {
+        std::lock_guard lock(t.controls);
+        try {
+            if (job.valid() && preparedSource == path)
+                throw std::runtime_error("Wait for the audio export to finish before deleting this recording.");
+            t.trashRecording(path);
+            if (recordings.isVisible())
+                recordings.recordingDeleted(path, t.selected);
+            message = "Recording moved to Trash";
+            if (skipNextTime && !saveDeletePreference(true) && recordings.isVisible())
+                recordings.showError(message);
+        } catch (const std::exception &e) {
+            message = e.what();
+            if (recordings.isVisible())
+                recordings.showError(message);
+        }
+        update();
+    }
+    void requestDelete(sketch::Path path, const String &description) {
+        if (path.empty() || deleteDialog)
+            return;
+        if (PropertiesFile(recordingPreferences()).getBoolValue(skipDeleteConfirmation)) {
+            deleteRecording(path);
+            return;
+        }
+        deleteDialog = std::make_unique<AlertWindow>(
+            "Delete recording?", "Are you sure you want to move this recording to Trash?\n\n" + description,
+            MessageBoxIconType::WarningIcon);
+        auto &dialog = *deleteDialog;
+        addChildComponent(dialog);
+        dontAskAgain.setSize(210, 26);
+        dontAskAgain.setToggleState(false, dontSendNotification);
+        dialog.addCustomComponent(&dontAskAgain);
+        dialog.addButton("No", 0, KeyPress(KeyPress::escapeKey), KeyPress(KeyPress::returnKey));
+        dialog.addButton("Yes", 1);
+        dialog.setCentrePosition(getLocalBounds().getCentre());
+        dialog.enterModalState(false, ModalCallbackFunction::create(
+            [safe = Component::SafePointer<Editor>(this), path = std::move(path)](int result) {
+                if (!safe)
+                    return;
+                const bool skip = safe->dontAskAgain.getToggleState();
+                safe->deleteDialog.reset();
+                if (result == 1)
+                    safe->deleteRecording(path, skip);
+            }));
+        dialog.toFront(false);
+        dialog.getButton("No")->grabKeyboardFocus();
     }
     sketch::Range selection() const {
         auto r = t.range;
@@ -1415,6 +1553,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                         : "Continue this tape, or start recording if there is no current tape");
         newRecording.setTooltip("Start a new tape with the current recording mode");
         const bool controlsVisible = !settingsOpen;
+        const bool canTrash = controlsVisible && !engaged && !t.selected.empty();
+        trash.setVisible(canTrash);
+        trash.setEnabled(canTrash && !(job.valid() && preparedSource == t.selected));
         capture.setVisible(controlsVisible && captureOpen);
         capture.selectIdea(currentIdea);
         capture.tick();
@@ -1570,7 +1711,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
              markersButton, label, session, gain, meter, gainText, selectionMode,
              recordingRemaining, markBack, markAhead, backConfig, aheadConfig, undo, redo, previousMark,
              nextMark, previewMark, markCount, idea, shelf, editIdeaButton, snapshotButton,
-             captureDisclosure, captureStatus);
+             captureDisclosure, captureStatus, trash);
         addChildComponent(capture);
         captureStatus.setColour(Label::textColourId, muted);
         captureStatus.setFont(FontOptions(13.f));
@@ -1607,6 +1748,18 @@ class Editor final : public AudioProcessorEditor, private Timer {
             t.newRecording();
             message.clear();
             update();
+        };
+        trash.onClick = [this] {
+            std::lock_guard lock(t.controls);
+            if (t.recordingEngaged() || t.selected.empty())
+                return;
+            String description(t.selected.filename().string());
+            try {
+                const auto info = inspect(t.selected);
+                description = String(info.project) + " / " + String(info.track) + " / " +
+                              Time::fromISO8601(String(info.createdUTC)).formatted("%Y-%m-%d  %H:%M:%S");
+            } catch (const std::exception &) {}
+            requestDelete(t.selected, description);
         };
         captureAction.setTitle("Recording action");
         newRecording.setTitle("New Recording");
@@ -1701,6 +1854,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
             t.pin = -1;
             message.clear();
             update();
+        };
+        recordings.onDelete = [this](const sketch::Path &path, const String &description) {
+            requestDelete(path, description);
+        };
+        recordings.onSettings = [this] {
+            returnToRecordings = true;
+            settingsButton.onClick();
         };
         recordings.onIdea = [this](const sketch::Path &path, const Idea &item) {
             std::lock_guard lock(t.controls);
@@ -1870,7 +2030,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                                                &folderTitle, &folderPath, &folder, &timecode,
                                                                &lengthTitle, &lengthHelp, &maximumLength,
                                                                &triggersTitle, &markerSpace, &markerHotkey,
-                                                               &clearHotkey, &markerMidi})
+                                                               &clearHotkey, &markerMidi, &dontAskDelete})
             settingsPage.addAndMakeVisible(c);
         settingsTitle.setText("Settings", dontSendNotification);
         settingsTitle.setFont(FontOptions(24.f, Font::bold));
@@ -1894,6 +2054,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
             std::lock_guard lock(t.controls);
             t.markerSpace = markerSpace.getToggleState();
         };
+        dontAskDelete.onClick = [this] {
+            if (!saveDeletePreference(dontAskDelete.getToggleState())) {
+                dontAskDelete.setToggleState(!dontAskDelete.getToggleState(), dontSendNotification);
+                dontAskDelete.setTooltip(message);
+            } else {
+                dontAskDelete.setTooltip("Applies to the tape and Stored Recordings.");
+            }
+        };
+        dontAskDelete.setTooltip("Applies to the tape and Stored Recordings.");
         markerHotkey.setTooltip("Assign a marker shortcut for when Sketch Tape has keyboard focus");
         markerHotkey.onClick = [this] {
             std::lock_guard lock(t.controls);
@@ -1924,6 +2093,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 std::lock_guard lock(t.controls);
                 maximumLength.setText(String(t.minutes), false);
                 markerSpace.setToggleState(t.markerSpace, dontSendNotification);
+                dontAskDelete.setToggleState(PropertiesFile(recordingPreferences()).getBoolValue(skipDeleteConfirmation),
+                                             dontSendNotification);
                 updateHotkeyButton();
                 refreshMidiDevices();
             }
@@ -1933,9 +2104,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
                     c != &settingsPage && c != &recordings)
                     c->setVisible(!settingsOpen);
             settingsPage.setVisible(settingsOpen);
-            settingsButton.setButtonText(settingsOpen ? "Back to Tape" : "Settings");
+            settingsButton.setButtonText(settingsOpen ? (returnToRecordings ? "Back to Recordings" : "Back to Tape")
+                                                      : "Settings");
             update();
             resized();
+            if (!settingsOpen && std::exchange(returnToRecordings, false))
+                open.onClick();
         };
         recordingRemaining.setColour(Label::textColourId, muted);
         state.setFont(FontOptions(14.f, Font::bold));
@@ -2038,6 +2212,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             place(r, gain, 70);
             place(r, undo, 72);
             place(r, redo, 72);
+            place(r, trash, 36);
         }
 
         auto bottom = area.removeFromBottom(80);
@@ -2071,20 +2246,21 @@ class Editor final : public AudioProcessorEditor, private Timer {
             std::min(680, getWidth() - 32), std::min(440, getHeight() - 64)));
         settingsPage.setBounds(16, 64, getWidth() - 32, getHeight() - 80);
         auto pageArea = settingsPage.getLocalBounds().reduced(8);
-        settingsTitle.setBounds(pageArea.removeFromTop(40));
+        settingsTitle.setBounds(pageArea.removeFromTop(36));
         pageArea.removeFromTop(8);
         originTitle.setBounds(pageArea.removeFromTop(28));
-        originHelp.setBounds(pageArea.removeFromTop(32));
-        timecode.setBounds(pageArea.removeFromTop(34).removeFromLeft(240));
-        pageArea.removeFromTop(12);
+        originHelp.setBounds(pageArea.removeFromTop(25));
+        timecode.setBounds(pageArea.removeFromTop(32).removeFromLeft(240));
+        pageArea.removeFromTop(8);
         folderTitle.setBounds(pageArea.removeFromTop(28));
-        folderPath.setBounds(pageArea.removeFromTop(32));
-        folder.setBounds(pageArea.removeFromTop(34).removeFromLeft(160));
-        pageArea.removeFromTop(12);
+        folderPath.setBounds(pageArea.removeFromTop(25));
+        folder.setBounds(pageArea.removeFromTop(32).removeFromLeft(160));
+        pageArea.removeFromTop(8);
         lengthTitle.setBounds(pageArea.removeFromTop(28));
         auto lengthRow = pageArea.removeFromTop(32);
         maximumLength.setBounds(lengthRow.removeFromLeft(100));
         lengthHelp.setBounds(lengthRow.withTrimmedLeft(8));
+        dontAskDelete.setBounds(pageArea.removeFromTop(32).removeFromLeft(335));
         triggersTitle.setBounds(pageArea.removeFromTop(28));
         auto triggers = pageArea.removeFromTop(32);
         place(triggers, markerSpace, 145);

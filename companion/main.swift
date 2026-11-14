@@ -430,7 +430,10 @@ import os
     }
     func finishExport(_ request: Request, job: VideoExport, session: Session) async {
         await job.session.export()
-        defer { exportJobs.removeValue(forKey: request.owner) }
+        defer {
+            withExtendedLifetime(session) {}
+            exportJobs.removeValue(forKey: request.owner)
+        }
         if job.session.status == .completed {
             do {
                 try fm.moveItem(at: job.temporary, to: job.destination)

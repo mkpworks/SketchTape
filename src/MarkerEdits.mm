@@ -50,7 +50,6 @@ void save(const Path &path, NSDictionary *doc) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:doc options:0 error:nil];
     check(data && [data writeToFile:str(filename(path).string()) atomically:YES], "Marker history could not be saved");
 }
-MarkState state(NSDictionary *m) { return MarkState([m[@"state"] intValue]); }
 Marker decode(NSString *k, NSDictionary *m) {
     return {size_t(k.longLongValue), [m[@"frame"] longLongValue], utf(m[@"name"]), utf(m[@"uuid"]),
             utf(m[@"notes"]), utf(m[@"colour"])};
@@ -92,42 +91,6 @@ NSString *nameValue(const std::string &name, size_t id) {
     check(value.length <= 128, "Marker name must be 128 characters or fewer");
     return value.length ? value : key(id);
 }
-bool update(NSMutableDictionary *doc, const Path &path, Frame end, double rate, bool ended, std::optional<Frame> originsBefore) {
-    NSMutableDictionary *items = doc[@"items"];
-    bool changed = false;
-    std::optional<std::vector<MusicalSegment>> map;
-    for (NSString *k in [items allKeys]) {
-        NSMutableDictionary *m = items[k];
-        if (state(m) != MarkState::pending || [m[@"deleted"] boolValue]) continue;
-        const Frame origin = [m[@"origin"] longLongValue];
-        if ((originsBefore && origin >= *originsBefore) || (end < origin && !ended)) continue;
-        if (!map) map = readMusicalMap(path);
-        auto target = shiftMeasures(*map, rate, origin, [m[@"requested"] doubleValue]);
-        auto next = end > target.frame ? MarkState::resolved : ended ? MarkState::unresolved : MarkState::pending;
-        if (target.frame != [m[@"frame"] longLongValue] || next != state(m) ||
-            [m[@"timingSource"] intValue] != int(target.source)) {
-            changed = true;
-            m[@"frame"] = @(target.frame);
-            m[@"state"] = @(int(next));
-            m[@"actual"] = next == MarkState::resolved ? @(target.actual) : (NSObject *)NSNull.null;
-            m[@"timingSource"] = @(int(target.source));
-            m[@"updated"] = stamp();
-            if (next != MarkState::pending) {
-                for (NSString *stack in @[@"undo", @"redo"])
-                    for (NSMutableDictionary *cmd in doc[stack])
-                        if ([cmd[@"collection"] isEqual:@"items"] && [cmd[@"id"] isEqual:k])
-                            for (NSString *side in @[@"before", @"after"]) {
-                                NSMutableDictionary *snapshot = cmd[side];
-                                if ([snapshot isKindOfClass:NSMutableDictionary.class] &&
-                                    state(snapshot) == MarkState::pending && ![snapshot[@"deleted"] boolValue])
-                                    for (NSString *field in @[@"state", @"frame", @"actual", @"timingSource", @"updated"])
-                                        snapshot[field] = m[field];
-                            }
-            }
-        }
-    }
-    return changed;
-}
 } // namespace
 
 std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
@@ -138,7 +101,8 @@ std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
         std::vector<Marker> result;
         for (NSString *k in items) {
             NSDictionary *m = items[k];
-            if (k.longLongValue >= newMarkerBase && ![m[@"deleted"] boolValue] && state(m) == MarkState::resolved)
+            // Older tapes may contain scheduled entries. Only resolved entries are playable.
+            if (k.longLongValue >= newMarkerBase && ![m[@"deleted"] boolValue] && [m[@"state"] intValue] == 0)
                 result.push_back(decode(k, m));
         }
         std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.id > b.id; });
@@ -159,65 +123,23 @@ std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
     }
 }
 
-std::optional<MarkResult> createMarker(const Path &path, Frame origin, int measures, Frame end, double rate, bool live) {
-    if (end <= 0 || (measures > 0 && !live)) return {};
+std::optional<Frame> createMarker(const Path &path, Frame position, Frame available) {
+    if (available <= 0) return {};
     @autoreleasepool {
         Lock lock(path);
         auto doc = read(path);
-        origin = std::clamp<Frame>(origin, 0, live ? end - 1 : end);
-        auto target = measures ? shiftMeasures(readMusicalMap(path), rate, origin, measures)
-                               : MusicalTarget{origin, 0, false, TimingSource::host};
-        if (measures == 0)
-            for (const auto &m : namedMarkers(path, 0, SIZE_MAX))
-                if (m.frame == target.frame) return {};
-        size_t id = [doc[@"next"] unsignedLongLongValue] + 1;
+        const auto frame = std::clamp<Frame>(position, 0, available);
+        for (const auto &marker : namedMarkers(path, 0, SIZE_MAX))
+            if (marker.frame == frame) return {};
+        const size_t id = [doc[@"next"] unsignedLongLongValue] + 1;
         check(id > newMarkerBase && id < newMarkerBase * 2, "Marker ID limit reached");
         doc[@"next"] = @(id);
-        auto next = measures > 0 ? MarkState::pending : MarkState::resolved;
-        auto name = std::to_string(id - newMarkerBase);
         const auto tape = inspect(path);
         edit(doc, @"items", key(id),
-             @{@"uuid": str(uuid()), @"session": str(tape.id), @"name": str(name), @"frame": @(target.frame), @"origin": @(origin),
-               @"created": stamp(), @"state": @(int(next)), @"timingSource": @(int(target.source)),
-               @"action": measures > 0 ? @"mark_forward" : measures < 0 ? @"mark_backward" : @"mark_now",
-               @"requested": @(measures), @"actual": measures > 0 ? (NSObject *)NSNull.null : @(target.actual),
-               @"clamped": @(target.clamped)});
+             @{@"uuid": str(uuid()), @"session": str(tape.id), @"name": key(id - newMarkerBase),
+               @"frame": @(frame), @"created": stamp(), @"state": @0, @"action": @"mark_now"});
         save(path, doc);
-        return MarkResult{target.frame, next, target.clamped, target.source};
-    }
-}
-void updatePendingMarks(const Path &path, Frame committed, double rate, bool ended,
-                        std::optional<Frame> originsBefore) {
-    @autoreleasepool {
-        if (!std::filesystem::exists(filename(path))) return;
-        Lock lock(path);
-        auto doc = read(path);
-        if (update(doc, path, committed, rate, ended, originsBefore)) save(path, doc);
-    }
-}
-void recoverPendingMarks(const Path &path) {
-    const auto lease = path / "active-v1.lock";
-    int fd = open(lease.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    struct Close { int fd; ~Close() { close(fd); } } closeLease{fd};
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) return;
-    const auto info = inspect(path);
-    updatePendingMarks(path, info.frames, info.rate, true);
-}
-std::vector<Marker> pendingMarkers(const Path &path) {
-    @autoreleasepool {
-        auto doc = read(path);
-        std::vector<Marker> result;
-        NSDictionary *items = doc[@"items"];
-        for (NSString *k in items) {
-            NSDictionary *m = items[k];
-            if (![m[@"deleted"] boolValue] && state(m) != MarkState::resolved) {
-                auto marker = decode(k, m);
-                marker.status = int(state(m));
-                result.push_back(std::move(marker));
-            }
-        }
-        return result;
+        return frame;
     }
 }
 bool stepMarkerHistory(const Path &path, bool redo) {
@@ -253,15 +175,11 @@ void deleteMarker(const Path &path, size_t id) {
 }
 void moveMarker(const Path &path, size_t id, Frame frame) {
     check(frame >= 0 && frame < inspect(path).frames, "Marker is outside the recorded tape");
-    changeMarker(path, id, [&](auto m) { check(state(m) == MarkState::resolved, "Marker is not resolved");
+    changeMarker(path, id, [&](auto m) { check([m[@"state"] intValue] == 0, "Marker is not resolved");
                                         m[@"frame"] = @(frame); });
 }
 void annotateMarker(const Path &path, size_t id, std::string notes, std::string colour) {
     changeMarker(path, id, [&](auto m) { m[@"notes"] = str(notes); m[@"colour"] = str(colour); });
-}
-void cancelMarker(const Path &path, size_t id) {
-    changeMarker(path, id, [](auto m) { check(state(m) == MarkState::pending, "Marker is no longer pending");
-                                      m[@"state"] = @(int(MarkState::canceled)); });
 }
 void saveIdea(const Path &path, Range r, const std::string &title, const std::string &tags, bool favorite,
               const std::string &id) {

@@ -1,4 +1,7 @@
+#include "Library.h"
+#include "Media.h"
 #include "TransportControls.h"
+#include "RecordingState.h"
 #include "CapturePanel.h"
 #include "Theme.h"
 #include <future>
@@ -92,12 +95,33 @@ struct MarkButton : TextButton {
 };
 class WaveDragSurface final : public Component, public SettableTooltipClient {
     bool sent = false;
+    bool wanted = false;
 
   public:
     File ready;
     sketch::Range range;
     WaveDragSurface() {
         setTitle("Drag selected waveform into project");
+    }
+    void resetDrag() { sent = false; wanted = false; }
+    void releasePending() { wanted = false; }
+    bool pendingDrag() const { return wanted && !sent; }
+    // The file is written after the gesture starts. A move before it exists is remembered
+    // and performed as soon as the WAV is ready, while the mouse is still down.
+    bool offer(bool moved) {
+        if (!moved || sent)
+            return false;
+        if (!ready.existsAsFile()) {
+            wanted = true;
+            return false;
+        }
+        wanted = false;
+        sent = true;
+        const bool accepted = DragAndDropContainer::performExternalDragDropOfFiles(
+            {ready.getFullPathName()}, false, this);
+        if (!accepted)
+            sent = false;
+        return accepted;
     }
     void paint(Graphics &g) override {
         const bool available = ready != File{};
@@ -116,13 +140,15 @@ class WaveDragSurface final : public Component, public SettableTooltipClient {
                              Justification::centred, 1);
         }
     }
+    std::function<void()> pressed;
     void mouseDown(const MouseEvent &) override {
         sent = false;
+        wanted = false;
+        if (pressed)
+            pressed();
     }
     void mouseDrag(const MouseEvent &e) override {
-        if (!sent && e.getDistanceFromDragStart() > 4 && ready.existsAsFile())
-            sent =
-                DragAndDropContainer::performExternalDragDropOfFiles({ready.getFullPathName()}, false, this);
+        offer(e.getDistanceFromDragStart() > 4.f);
     }
 };
 class Wave : public Component, public TooltipClient, private Timer {
@@ -139,6 +165,16 @@ class Wave : public Component, public TooltipClient, private Timer {
         setTitle("Waveform selection and overview");
         startTimerHz(30);
         addChildComponent(surface);
+        // A click on the prepared region ends the gesture that revealed it, including
+        // when the mouse-up landed on the overlay instead of this waveform.
+        surface.pressed = [this] {
+            ++holdSerial;
+            dragging = false;
+            exportArmed = false;
+            gestureSettled = false;
+            selectionGesture = WaveGesture::none;
+            grabEditing = false;
+        };
     }
     WaveDragSurface surface;
     Info info;
@@ -155,6 +191,7 @@ class Wave : public Component, public TooltipClient, private Timer {
     sketch::Range cachedView;
     int cachedWidth = -1;
     std::function<void()> changed;
+    std::function<void()> armExport;
     std::function<void(Frame)> seek;
     std::function<void(Frame)> jump;
     std::function<void(const Marker &, Point<int>)> markerMenu;
@@ -163,19 +200,19 @@ class Wave : public Component, public TooltipClient, private Timer {
     static constexpr int rulerHeight = 40;
     static constexpr int overviewWaveHeight = 24, overviewRulerHeight = 18;
     int overviewTop() const { return getHeight() - overviewWaveHeight - overviewRulerHeight; }
-    bool byMeasure = true;
+    int panBandHeight() const { return std::clamp((overviewTop() - rulerHeight) / 4, 0, 14); }
+    bool inPanBand(int y) const {
+        const auto height = panBandHeight();
+        return (y >= rulerHeight && y < rulerHeight + height) ||
+               (y >= overviewTop() - height && y < overviewTop());
+    }
     struct Tick {
         Frame frame;
         String title, time;
     };
     std::vector<Tick> ticks;
-    void setMeasureMode(bool enabled) {
-        byMeasure = enabled;
-        cachedWidth = -1;
-        refresh();
-    }
     Frame selectionFrame(Frame position) const {
-        if (!byMeasure || position == 0 || position == info.frames)
+        if (position == 0 || position == info.frames)
             return position;
         auto point = nearestMeasures(tape.selected, info.rate, info.frames, {position}).front();
         return point.frame >= 0 ? point.frame : position;
@@ -241,21 +278,27 @@ class Wave : public Component, public TooltipClient, private Timer {
             return "Click to jump to marker; right-click for options";
         if (mouse.y >= overviewTop())
             return "Drag the middle to move the view. Drag either edge to resize it.";
+        if (info.frames > 0 && inPanBand(mouse.y))
+            return "Drag to move the zoomed waveform.";
         std::lock_guard lock(tape.controls);
         auto position = frame(mouse.x);
         if (mouse.y < rulerHeight)
             for (const auto &tick : ticks)
                 if (mouse.x >= int(x(tick.frame)) && mouse.x < int(x(tick.frame)) + 112)
                     position = tick.frame;
+        const bool dragHint = hitSelection({float(mouse.x), float(mouse.y)}).body;
+        auto withHint = [&](const String &text) {
+            return dragHint ? "Hold to drag into the project, or drag past the selection.\n" + text : text;
+        };
         if (position == detailFrame && tape.selected == detailPath)
-            return pointDetails;
+            return withHint(pointDetails);
         detailFrame = position;
         detailPath = tape.selected;
         auto host = projectFrames(tape.selected, info.rate, {position}).front();
         pointDetails = "Tape " + timelineTime(position, info.rate, 3) + "  |  sample " + String(position);
         if (host != INT64_MIN)
             pointDetails += "\nLogic " + timelineTime(host, info.rate, 3) + "  |  sample " + String(host);
-        return pointDetails;
+        return withHint(pointDetails);
     }
     void centreOnPlayhead() {
         const bool capturing = tape.recorder.busy() && tape.selected == tape.recorder.folder();
@@ -275,14 +318,27 @@ class Wave : public Component, public TooltipClient, private Timer {
         return OverviewDrag::pan;
     }
     void mouseMove(const MouseEvent &e) override {
+        if (exportArmed) {
+            setMouseCursor(surface.ready.existsAsFile() ? MouseCursor::DraggingHandCursor
+                                                         : MouseCursor::WaitCursor);
+            return;
+        }
+        const auto hit = hitSelection(e.position);
         if (overviewMarkerAt(e.getPosition()))
             setMouseCursor(MouseCursor::PointingHandCursor);
         else if (info.frames > 0 && e.y >= overviewTop())
             setMouseCursor(overviewHit(e.position.x) == OverviewDrag::pan
                                ? MouseCursor::DraggingHandCursor : MouseCursor::LeftRightResizeCursor);
+        else if (info.frames > 0 && markerAt(e.getPosition()) < 0 && inPanBand(e.y))
+            setMouseCursor(MouseCursor::DraggingHandCursor);
+        else if (!surface.isVisible() && hit.edge)
+            setMouseCursor(MouseCursor::LeftRightResizeCursor);
+        else if (!surface.isVisible() && hit.body)
+            setMouseCursor(MouseCursor::DraggingHandCursor);
         else
             setMouseCursor(markerAt(e.getPosition()) >= 0 ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor);
     }
+    void mouseEnter(const MouseEvent &e) override { mouseMove(e); }
     void refresh() {
         if (!dragging && !surface.isVisible())
             centreOnPlayhead();
@@ -316,9 +372,7 @@ class Wave : public Component, public TooltipClient, private Timer {
             }
             if (positions.empty() && info.frames > 0)
                 positions.push_back(std::clamp<Frame>(view.first, 0, info.frames));
-            std::vector<MeasurePoint> measures(positions.size());
-            if (byMeasure)
-                measures = nearestMeasures(tape.selected, info.rate, info.frames, positions);
+            auto measures = nearestMeasures(tape.selected, info.rate, info.frames, positions);
             for (size_t i = 0; i < positions.size(); ++i) {
                 auto f = measures[i].frame;
                 if (f < view.first || f >= view.end)
@@ -358,7 +412,9 @@ class Wave : public Component, public TooltipClient, private Timer {
         }
         surface.range = r;
         surface.ready = File{};
+        surface.resetDrag();
         surface.setMouseCursor(MouseCursor::WaitCursor);
+        setMouseCursor(MouseCursor::WaitCursor);
         surface.setVisible(true);
         refresh();
         surface.repaint();
@@ -371,11 +427,27 @@ class Wave : public Component, public TooltipClient, private Timer {
                 : "After dropping in Logic, choose Edit > Move > To Recorded Position.\n"
                   "For later movement, choose Bar or Beat in Logic's Snap menu.");
         surface.setMouseCursor(MouseCursor::DraggingHandCursor);
+        if (exportArmed)
+            setMouseCursor(MouseCursor::DraggingHandCursor);
         surface.repaint();
+        if (exportArmed && dragging && surface.pendingDrag()) {
+            Component::SafePointer<Wave> self(this);
+            MessageManager::callAsync([self] {
+                if (self != nullptr && self->dragging && self->exportArmed)
+                    self->surface.offer(true);
+            });
+        }
     }
     void editMode() {
         surface.ready = File{};
+        surface.resetDrag();
         surface.setVisible(false);
+        // prepare() leaves drag mode and immediately re-enters it. Keep the gesture
+        // across that handoff, and clear it for a real return to selection editing.
+        if (!armingExport) {
+            exportArmed = false;
+            gestureSettled = false;
+        }
     }
     Frame viewCentre() const { return view.first + (view.end - view.first) / 2; }
     float x(Frame frame) const {
@@ -419,6 +491,12 @@ class Wave : public Component, public TooltipClient, private Timer {
         std::lock_guard lock(tape.controls);
         g.fillAll(panel);
         const int h = overviewTop();
+        if (info.frames > 0) {
+            const auto height = panBandHeight();
+            g.setColour(mint.withAlpha(.06f));
+            g.fillRect(0, rulerHeight, getWidth(), height);
+            g.fillRect(0, h - height, getWidth(), height);
+        }
         auto r = tape.range;
         g.setColour(mint.withAlpha(.13f));
         g.fillRect(Rectangle<float>(x(r.first), 0.f, x(r.end) - x(r.first), float(h)));
@@ -438,8 +516,8 @@ class Wave : public Component, public TooltipClient, private Timer {
             g.setColour(ink);
             g.setFont(FontOptions(13.f, Font::bold));
             g.drawText(tick.title, left + 5, tick.time.isEmpty() ? 10 : 1, 108, 19, Justification::left);
-            g.setColour(mint.withAlpha(.75f));
-            g.setFont(FontOptions(11.f));
+            g.setColour(mint);
+            g.setFont(FontOptions(13.f, Font::bold));
             g.drawText(tick.time, left + 5, 19, 108, 16, Justification::left);
             g.setColour(ink.withAlpha(.12f));
             g.drawVerticalLine(left, 2, h);
@@ -496,9 +574,9 @@ class Wave : public Component, public TooltipClient, private Timer {
     }
     void paintOverChildren(Graphics &g) override {
         std::lock_guard lock(tape.controls);
-        const bool navigatingOverview = dragging && navigating;
-        const auto head = navigatingOverview ? viewCentre() : tape.playhead();
-        const float left = surface.isVisible() && !navigatingOverview ? x(head) : getWidth() / 2.f;
+        const bool movingView = dragging && navigating;
+        const auto head = movingView ? viewCentre() : tape.playhead();
+        const float left = surface.isVisible() && !movingView ? x(head) : getWidth() / 2.f;
         g.setColour(blue);
         g.fillRect(left - 1.f, 0.f, 2.f, float(overviewTop()));
         juce::Path pointer;
@@ -515,133 +593,333 @@ class Wave : public Component, public TooltipClient, private Timer {
             }
         }
     }
+    // The highlighted selection is the drag source. Its edges still resize, and a quick
+    // drag still redraws the range. Holding the interior, or pulling past it, prepares
+    // the same WAV as "Drag Audio into Project".
+    struct SelectionHit {
+        bool body = false, edge = false, outside = false;
+    };
+    SelectionHit hitSelection(Point<float> position) const {
+        SelectionHit hit;
+        if (info.frames <= 0 || tape.range.end <= tape.range.first || position.y < rulerHeight ||
+            position.y >= overviewTop() || inPanBand(int(position.y)))
+            return hit;
+        const float left = x(tape.range.first), right = x(tape.range.end);
+        const float lo = std::min(left, right), hi = std::max(left, right);
+        hit.edge = std::abs(position.x - left) < 10.f || std::abs(position.x - right) < 10.f;
+        hit.body = !hit.edge && position.x > lo && position.x < hi;
+        hit.outside = !hit.edge && !hit.body;
+        return hit;
+    }
+    bool pointerLeftOriginal(Point<float> position) const {
+        if (position.x < 0.f || position.y < 0.f || position.x >= float(getWidth()) ||
+            position.y >= float(getHeight()))
+            return true;
+        if (gestureRange.end <= gestureRange.first)
+            return false;
+        if (position.y < float(rulerHeight) || position.y >= float(overviewTop()))
+            return true;
+        const float lo = std::min(x(gestureRange.first), x(gestureRange.end));
+        const float hi = std::max(x(gestureRange.first), x(gestureRange.end));
+        return position.x < lo - exitPad || position.x > hi + exitPad;
+    }
+    // Drawing a range stays horizontal. Leaving the waveform on a vertical drag picks up
+    // the selection that was already playing and drops it on Logic.
+    bool pullingSelectionOff(Point<float> position) const {
+        const float dx = std::abs(position.x - gestureDown.x);
+        const float dy = std::abs(position.y - gestureDown.y);
+        const bool outsideWave = position.y < float(rulerHeight) || position.y >= float(overviewTop()) ||
+                                 position.x < 0.f || position.y < 0.f || position.x >= float(getWidth()) ||
+                                 position.y >= float(getHeight());
+        return outsideWave && dy >= 18.f && dy > dx * 1.25f;
+    }
+    void scheduleHold() {
+        const auto serial = holdSerial;
+        Component::SafePointer<Wave> self(this);
+        Timer::callAfterDelay(int(holdToDragMs), [self, serial] {
+            if (self == nullptr || self->holdSerial != serial)
+                return;
+            bool arm = false;
+            {
+                std::lock_guard lock(self->tape.controls);
+                arm = self->selectionGesture == WaveGesture::grab && !self->grabEditing && self->dragging;
+            }
+            if (arm)
+                self->beginExportGesture();
+        });
+    }
+    void beginExportGesture() {
+        if (gestureSettled || armingExport)
+            return;
+        gestureSettled = true;
+        selectionGesture = WaveGesture::none;
+        grabEditing = false;
+        canPickUpOutside = false;
+        armedDistance = gestureDistance;
+        if (surface.isVisible()) {
+            exportArmed = true;
+            return;
+        }
+        armingExport = true;
+        if (armExport)
+            armExport();
+        armingExport = false;
+        exportArmed = surface.isVisible();
+    }
+    void placeSelectionAnchor(float pixel) {
+        if (tape.range.end > tape.range.first && std::abs(x(tape.range.first) - pixel) < 10)
+            anchor = tape.range.end;
+        else if (tape.range.end > tape.range.first && std::abs(x(tape.range.end) - pixel) < 10)
+            anchor = tape.range.first;
+        else
+            anchor = selectionFrame(frame(int(pixel)));
+        tape.pin = -1;
+        const auto head = tape.playhead();
+        tape.preview.stop();
+        tape.preview.position = tape.recordingEngaged() ? -1 : head;
+    }
     void mouseDown(const MouseEvent &e) override {
         if (!info.frames)
             return;
-        std::lock_guard lock(tape.controls);
-        markerGesture = false;
-        overviewMarkerClick.reset();
-        if (!e.mods.isPopupMenu())
-            if (const auto *id = snapshotAt(e.getPosition())) {
+        ++holdSerial;
+        bool follow = false;
+        bool hold = false;
+        {
+            std::lock_guard lock(tape.controls);
+            markerGesture = false;
+            overviewMarkerClick.reset();
+            selectionGesture = WaveGesture::none;
+            grabEditing = false;
+            canPickUpOutside = false;
+            gestureSettled = false;
+            exportArmed = false;
+            gestureDistance = 0;
+            if (!e.mods.isPopupMenu())
+                if (const auto *id = snapshotAt(e.getPosition())) {
+                    markerGesture = true;
+                    showSnapshot(*id);
+                    return;
+                }
+            if (const auto index = markerAt(e.getPosition()); index >= 0) {
                 markerGesture = true;
-                showSnapshot(*id);
+                const auto &marker = visibleMarks[size_t(index)];
+                if (e.mods.isPopupMenu())
+                    markerMenu(marker, e.getScreenPosition());
+                else
+                    jump(marker.frame);
                 return;
             }
-        if (const auto index = markerAt(e.getPosition()); index >= 0) {
-            markerGesture = true;
-            const auto &marker = visibleMarks[size_t(index)];
-            if (e.mods.isPopupMenu())
-                markerMenu(marker, e.getScreenPosition());
-            else
-                jump(marker.frame);
-            return;
-        }
-        const auto *overviewMarker = overviewMarkerAt(e.getPosition());
-        if (overviewMarker && e.mods.isPopupMenu()) {
-            markerGesture = true;
-            markerMenu(*overviewMarker, e.getScreenPosition());
-            return;
-        }
-        dragging = true;
-        navigating = e.y >= overviewTop();
-        Frame f = frame(e.x);
-        scrubbing = e.y < rulerHeight;
-        gestureView = view;
-        if (navigating) {
-            if (overviewMarker && e.mods.isLeftButtonDown())
-                overviewMarkerClick = overviewMarker->frame;
-            overviewDrag = overviewHit(e.position.x);
-            overviewStartX = e.position.x;
-            overviewFrames = info.frames;
-            // Clicking the body retains the grab offset; clicking outside pages to that position.
-            const auto clicked = Frame(e.position.x * overviewFrames / std::max(1, getWidth()));
-            if (!overviewMarkerClick && overviewDrag == OverviewDrag::pan &&
-                (clicked < view.first || clicked > view.end)) {
-                const auto span = std::min(overviewFrames, view.end - view.first);
-                const auto first = std::clamp<Frame>(clicked - span / 2, 0, overviewFrames - span);
-                gestureView = view = {first, first + span};
+            const auto *overviewMarker = overviewMarkerAt(e.getPosition());
+            if (overviewMarker && e.mods.isPopupMenu()) {
+                markerGesture = true;
+                markerMenu(*overviewMarker, e.getScreenPosition());
+                return;
             }
-            mouseMove(e);
+            dragging = true;
+            panningWave = e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && inPanBand(e.y);
+            navigating = e.y >= overviewTop() || panningWave;
+            scrubbing = e.y < rulerHeight;
+            gestureView = view;
+            gestureDown = e.position;
+            gestureDownMs = Time::getMillisecondCounter();
+            if (panningWave) {
+                overviewDrag = OverviewDrag::pan;
+                overviewStartX = e.position.x;
+                overviewFrames = info.frames;
+                setMouseCursor(MouseCursor::DraggingHandCursor);
+            } else if (navigating) {
+                if (overviewMarker && e.mods.isLeftButtonDown())
+                    overviewMarkerClick = overviewMarker->frame;
+                overviewDrag = overviewHit(e.position.x);
+                overviewStartX = e.position.x;
+                overviewFrames = info.frames;
+                // Clicking the body retains the grab offset; clicking outside pages to that position.
+                const auto clicked = Frame(e.position.x * overviewFrames / std::max(1, getWidth()));
+                if (!overviewMarkerClick && overviewDrag == OverviewDrag::pan &&
+                    (clicked < view.first || clicked > view.end)) {
+                    const auto span = std::min(overviewFrames, view.end - view.first);
+                    const auto first = std::clamp<Frame>(clicked - span / 2, 0, overviewFrames - span);
+                    gestureView = view = {first, first + span};
+                }
+                mouseMove(e);
+            }
+            if (scrubbing) {
+                follow = true;
+            } else if (!navigating && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() &&
+                       hitSelection(e.position).body) {
+                selectionGesture = WaveGesture::grab;
+                gestureRange = tape.range;
+                hold = true;
+            } else {
+                if (!navigating) {
+                    const auto hit = hitSelection(e.position);
+                    canPickUpOutside = hit.outside;
+                    gestureRange = tape.range;
+                    placeSelectionAnchor(e.x);
+                }
+                follow = true;
+            }
         }
-        if (scrubbing) {
+        if (hold)
+            scheduleHold();
+        if (follow)
             mouseDrag(e);
-            return;
-        }
-        if (!navigating) {
-            if (tape.range.end > tape.range.first && std::abs(x(tape.range.first) - e.x) < 10)
-                anchor = tape.range.end;
-            else if (tape.range.end > tape.range.first && std::abs(x(tape.range.end) - e.x) < 10)
-                anchor = tape.range.first;
-            else
-                anchor = selectionFrame(f);
-            tape.pin = -1;
-            const auto head = tape.playhead();
-            tape.preview.stop();
-            tape.preview.position = tape.recordingEngaged() ? -1 : head;
-        }
-        mouseDrag(e);
     }
     void mouseDrag(const MouseEvent &e) override {
-        if (markerGesture) return;
-        std::lock_guard lock(tape.controls);
-        if (scrubbing) {
-            seek(frameAt(e.x, gestureView));
+        if (markerGesture || !dragging)
             return;
-        }
-        if (navigating) {
-            const auto delta = Frame(std::llround((e.position.x - overviewStartX) * overviewFrames /
-                                                  std::max(1, getWidth())));
-            const auto minimum = std::min<Frame>(overviewFrames,
-                                                std::max<Frame>(256, (overviewFrames + 127) / 128));
-            if (overviewDrag == OverviewDrag::pan) {
-                const auto span = gestureView.end - gestureView.first;
-                const auto first = std::clamp<Frame>(gestureView.first + delta,
-                    std::min<Frame>(0, gestureView.first), std::max(overviewFrames, gestureView.end) - span);
-                view = {first, first + span};
-            } else if (delta != 0) {
-                if (overviewDrag == OverviewDrag::left) {
-                    const auto end = std::clamp<Frame>(gestureView.end, minimum, overviewFrames);
-                    view = {std::clamp<Frame>(std::max<Frame>(0, gestureView.first) + delta, 0, end - minimum), end};
+        gestureDistance = e.getDistanceFromDragStart();
+        bool arm = false;
+        bool offer = false;
+        {
+            std::lock_guard lock(tape.controls);
+            if (gestureSettled) {
+                offer = exportArmed && gestureDistance > armedDistance + dragSlop;
+            } else if (selectionGesture == WaveGesture::grab) {
+                const bool held = Time::getMillisecondCounter() - gestureDownMs >= holdToDragMs;
+                const bool moved = gestureDistance > editSlop;
+                const bool left = pointerLeftOriginal(e.position);
+                if (!moved && !held && !left)
+                    return;
+                if (left || (held && !grabEditing)) {
+                    if (grabEditing) {
+                        tape.range = gestureRange;
+                        changed();
+                    }
+                    arm = true;
+                    offer = left;
                 } else {
-                    const auto first = std::clamp<Frame>(gestureView.first, 0, overviewFrames - minimum);
-                    view = {first, std::clamp<Frame>(std::min(overviewFrames, gestureView.end) + delta,
-                                                   first + minimum, overviewFrames)};
+                    if (!grabEditing) {
+                        grabEditing = true;
+                        placeSelectionAnchor(gestureDown.x);
+                    }
+                    const Frame f = selectionFrame(frame(e.x));
+                    tape.range = {std::min(f, anchor), std::max(f, anchor)};
+                    changed();
+                    repaint();
                 }
+            } else if (scrubbing) {
+                seek(frameAt(e.x, gestureView));
+            } else if (navigating) {
+                // The overview moves its viewport box. The zoomed waveform moves the audio under the grab point.
+                const auto framesPerWidth = panningWave ? -(gestureView.end - gestureView.first) : overviewFrames;
+                const auto delta = Frame(std::llround((e.position.x - overviewStartX) * framesPerWidth /
+                                                      std::max(1, getWidth())));
+                const auto minimum = std::min<Frame>(overviewFrames,
+                                                    std::max<Frame>(256, (overviewFrames + 127) / 128));
+                if (overviewDrag == OverviewDrag::pan) {
+                    const auto span = gestureView.end - gestureView.first;
+                    const auto first = std::clamp<Frame>(gestureView.first + delta,
+                        std::min<Frame>(0, gestureView.first), std::max(overviewFrames, gestureView.end) - span);
+                    view = {first, first + span};
+                } else if (delta != 0) {
+                    if (overviewDrag == OverviewDrag::left) {
+                        const auto end = std::clamp<Frame>(gestureView.end, minimum, overviewFrames);
+                        view = {std::clamp<Frame>(std::max<Frame>(0, gestureView.first) + delta, 0, end - minimum), end};
+                    } else {
+                        const auto first = std::clamp<Frame>(gestureView.first, 0, overviewFrames - minimum);
+                        view = {first, std::clamp<Frame>(std::min(overviewFrames, gestureView.end) + delta,
+                                                       first + minimum, overviewFrames)};
+                    }
+                } else {
+                    view = gestureView;
+                }
+                refresh();
+            } else if (canPickUpOutside && pullingSelectionOff(e.position)) {
+                tape.range = gestureRange;
+                changed();
+                arm = true;
+                offer = true;
             } else {
-                view = gestureView;
+                const Frame f = selectionFrame(frame(e.x));
+                tape.range = {std::min(f, anchor), std::max(f, anchor)};
+                changed();
+                repaint();
             }
-            refresh();
-        } else {
-            Frame f = selectionFrame(frame(e.x));
-            tape.range = {std::min(f, anchor), std::max(f, anchor)};
-            changed();
-            repaint();
         }
+        if (arm)
+            beginExportGesture();
+        if (offer)
+            surface.offer(true);
     }
 
     void mouseUp(const MouseEvent &e) override {
-        if (markerGesture) { markerGesture = false; return; }
+        ++holdSerial;
+        if (markerGesture) {
+            markerGesture = false;
+            return;
+        }
+        if (!dragging)
+            return;
+        bool arm = false;
+        {
+            std::lock_guard lock(tape.controls);
+            if (!gestureSettled && selectionGesture == WaveGesture::grab && !grabEditing &&
+                Time::getMillisecondCounter() - gestureDownMs >= holdToDragMs)
+                arm = true;
+            else if (!gestureSettled && selectionGesture == WaveGesture::grab && !grabEditing)
+                placeSelectionAnchor(gestureDown.x);
+        }
+        if (arm)
+            beginExportGesture();
+        else if (!gestureSettled && selectionGesture == WaveGesture::grab && !grabEditing) {
+            std::lock_guard lock(tape.controls);
+            const Frame f = selectionFrame(frame(e.x));
+            tape.range = {std::min(f, anchor), std::max(f, anchor)};
+            changed();
+        }
+        if (gestureSettled) {
+            const bool keepSurface = surface.isVisible();
+            dragging = false;
+            exportArmed = false;
+            gestureSettled = false;
+            selectionGesture = WaveGesture::none;
+            grabEditing = false;
+            canPickUpOutside = false;
+            if (keepSurface && !surface.ready.existsAsFile())
+                surface.releasePending();
+            if (keepSurface)
+                mouseMove(e);
+            else
+                refresh();
+            return;
+        }
         dragging = false;
+        selectionGesture = WaveGesture::none;
+        grabEditing = false;
+        canPickUpOutside = false;
         const auto clickedMarker = std::exchange(overviewMarkerClick, {});
         if (clickedMarker && !e.mouseWasDraggedSinceMouseDown()) {
             jump(*clickedMarker);
             return;
         }
-        if (navigating)
+        if (navigating && (!panningWave || view.first != gestureView.first))
             seek(viewCentre());
         else
             refresh();
+        if (panningWave)
+            mouseMove(e);
     }
 
   private:
+    enum class WaveGesture { none, grab };
+    WaveGesture selectionGesture = WaveGesture::none;
     sketch::Range gestureView;
+    sketch::Range gestureRange{};
+    Point<float> gestureDown{};
+    uint32 gestureDownMs = 0, holdSerial = 0;
+    float gestureDistance = 0, armedDistance = 0;
     OverviewDrag overviewDrag = OverviewDrag::pan;
     float overviewStartX = 0;
     Frame overviewFrames = 0;
-    bool navigating = false, scrubbing = false;
+    bool navigating = false, panningWave = false, scrubbing = false;
+    bool grabEditing = false, canPickUpOutside = false;
+    bool exportArmed = false, armingExport = false, gestureSettled = false;
     Frame anchor = 0, detailFrame = -1;
     sketch::Path detailPath;
     String pointDetails;
+    static constexpr uint32 holdToDragMs = 100;
+    static constexpr float dragSlop = 4.f, editSlop = 10.f, exitPad = 6.f;
 };
 class SettingsPage final : public Component {
   public:
@@ -683,17 +961,18 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     static constexpr int deleteColumn = 5;
     struct Row {
         sketch::Path path;
-        String project, track, date, duration;
+        String project, projectId, track, date, duration, title, size, format, tags;
+        uint64_t bytes=0;
         double seconds = 0;
         Time created;
-        std::optional<Idea> idea;
-        String search;
     };
     std::vector<Row> rows, allRows;
-    TextEditor search;
-    ToggleButton favorites{"Favorites"};
-    bool shelfMode = false;
+    uint64_t scanGeneration = 0;
+    std::unique_ptr<AlertWindow> associationDialog;
+    String projectId;
     sketch::Path current;
+    ToggleButton projectOnly{"Show only this project's files"};
+    TextButton projectButton{"Project..."}, libraryButton{"Open Library"}, imagesButton{"Images…"};
     TableListBox table{"Stored Recordings", this};
     TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Close"};
     Label heading, empty, error;
@@ -706,7 +985,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         if (column == deleteColumn || !isPositiveAndBelow(row, getNumRows()))
             return;
         const auto &item = rows[size_t(row)];
-        const auto &text = column == 1 ? item.project : column == 2 ? item.track : column == 3 ? item.date : item.duration;
+        const auto &text = column == 1 ? item.project : column == 2 ? item.track : column == 3 ? item.date : column == 6 ? item.title : column == 7 ? item.size : column == 8 ? item.format : column == 9 ? item.tags : item.duration;
         g.setColour(item.path == current ? mint : ink);
         g.setFont(FontOptions(fontSize));
         g.drawFittedText(text, 8, 0, width - 16, height, Justification::centredLeft, 1);
@@ -721,7 +1000,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         button->setTitle("Delete recording: " + item.project + " / " + item.track + " / " + item.date);
         button->onClick = [this, path = item.path, description = item.project + " / " + item.track + " / " + item.date] {
             MessageManager::callAsync([safe = SafePointer<RecordingsTable>(this), path, description] {
-                if (safe && safe->isVisible() && !safe->shelfMode)
+                if (safe && safe->isVisible())
                     safe->onDelete(path, description);
             });
         };
@@ -729,7 +1008,11 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     }
     void sortOrderChanged(int column, bool forwards) override {
         std::sort(rows.begin(), rows.end(), [=](const Row &a, const Row &b) {
-            const int order = column == 1 ? a.project.compareNatural(b.project)
+            const int order = column == 6 ? a.title.compareNatural(b.title)
+                              : column == 7 ? (a.bytes>b.bytes)-(a.bytes<b.bytes)
+                              : column == 8 ? a.format.compareNatural(b.format)
+                              : column == 9 ? a.tags.compareNatural(b.tags)
+                              : column == 1 ? a.project.compareNatural(b.project)
                               : column == 2 ? a.track.compareNatural(b.track)
                                             : column == 3 ? (a.created > b.created) - (a.created < b.created)
                                                           : (a.seconds > b.seconds) - (a.seconds < b.seconds);
@@ -749,7 +1032,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
             return;
         auto item = rows[size_t(row)];
         dismiss();
-        if (item.idea) onIdea(item.path, *item.idea); else onSelect(item.path);
+        onSelect(item.path);
     }
     void cellClicked(int row, int column, const MouseEvent &event) override {
         if (column != deleteColumn && !event.mods.isPopupMenu())
@@ -767,35 +1050,68 @@ class RecordingsTable final : public Component, private TableListBoxModel {
   public:
     std::function<void(const sketch::Path &)> onSelect;
     std::function<void(const sketch::Path &, const String &)> onDelete;
-    std::function<void()> onFinder, onSettings;
-    std::function<void(const sketch::Path &, const Idea &)> onIdea;
-    void filter() {
-        rows.clear();
-        const auto query = search.getText().trim();
-        for (const auto &row : allRows)
-            if ((!shelfMode || !favorites.getToggleState() || (row.idea && row.idea->favorite)) &&
-                (!shelfMode || query.isEmpty() || row.search.containsIgnoreCase(query)))
-                rows.push_back(row);
-        auto &header = table.getHeader();
-        sortOrderChanged(header.getSortColumnId(), header.isSortedForwards());
-        empty.setText(shelfMode ? "No matching ideas" : "No stored recordings", dontSendNotification);
-        empty.setVisible(rows.empty());
-    }
+    std::function<void()> onFinder, onSettings, onLibrary, onImages;
+    std::function<void(const String &, const String &)> onProject;
     RecordingsTable() {
         addAndMakeVisible(heading);
+        addAndMakeVisible(projectOnly);
+        addAndMakeVisible(projectButton);
+        addAndMakeVisible(libraryButton);
+        addAndMakeVisible(imagesButton);
+        imagesButton.onClick = [this] { dismiss(); onImages(); };
+        projectOnly.setToggleState(true, dontSendNotification);
+        projectOnly.onClick = [this] { filterRows(); };
+        libraryButton.onClick = [this] { dismiss(); onLibrary(); };
+        projectButton.onClick = [this] {
+            PopupMenu menu;
+            menu.addItem(1, "New logical project / Fork this project");
+            menu.addItem(2, "Copy current project ID");
+            menu.addItem(3, "Join using project ID...");
+            menu.addSeparator();
+            std::vector<std::pair<String, String>> choices;
+            for (const auto &row : allRows) {
+                if (row.projectId.isEmpty()) continue;
+                if (std::none_of(choices.begin(), choices.end(), [&](const auto &p) { return p.first == row.projectId; }))
+                    choices.emplace_back(row.projectId, row.project);
+            }
+            for (size_t i=0; i<choices.size(); ++i)
+                menu.addItem(int(i)+4, choices[i].second + " [" + choices[i].first.substring(0,8) + "]", true, choices[i].first == projectId);
+            menu.showMenuAsync(PopupMenu::Options().withTargetComponent(&projectButton),
+                [safe=SafePointer<RecordingsTable>(this),choices](int result) {
+                    if (!safe) return;
+                    if (result == 2) { SystemClipboard::copyTextToClipboard(safe->projectId); return; }
+                    if (result == 3) {
+                        safe->associationDialog=std::make_unique<AlertWindow>("Join logical project", "Paste the project ID copied from another Sketch Tape instance. This affects new recordings.", AlertWindow::NoIcon);
+                        safe->associationDialog->addTextEditor("id", {}, "Project UUID");
+                        safe->associationDialog->addTextEditor("name", {}, "Display name");
+                        safe->associationDialog->addButton("Join",1);safe->associationDialog->addButton("Cancel",0);
+                        safe->associationDialog->enterModalState(true,ModalCallbackFunction::create([safe](int choice){
+                            if(!safe||choice!=1)return;
+                            const auto id=safe->associationDialog->getTextEditorContents("id").trim().toUpperCase();
+                            const auto compact=id.removeCharacters("-");
+                            if(id.length()!=36||compact.length()!=32||!compact.containsOnly("0123456789ABCDEF")||Uuid(id).isNull()){safe->showError("Enter a valid project UUID.");return;}
+                            safe->projectId=id;safe->onProject(id,safe->associationDialog->getTextEditorContents("name").trim());safe->filterRows();
+                        }),false);
+                        return;
+                    }
+                    if (result == 1) {
+                        safe->projectId = String(sketch::uuid());
+                        safe->onProject(safe->projectId, {});
+                    } else if (result >= 4 && size_t(result-4)<choices.size()) {
+                        safe->projectId = choices[size_t(result-4)].first;
+                        safe->onProject(safe->projectId, choices[size_t(result-4)].second);
+                    }
+                    safe->filterRows();
+                });
+        };
         addAndMakeVisible(table);
         addAndMakeVisible(finder);
         addAndMakeVisible(preferences);
         addAndMakeVisible(closeButton);
         addChildComponent(empty);
-        addChildComponent(search);
-        addChildComponent(favorites);
         addChildComponent(error);
         error.setColour(Label::textColourId, red);
         error.setFont(FontOptions(fontSize));
-        search.setTextToShowWhenEmpty("Search titles, tags, projects, tracks and capture sources", muted);
-        search.onTextChange = [this] { filter(); };
-        favorites.onClick = [this] { filter(); };
         heading.setText("Stored Recordings", dontSendNotification);
         heading.setFont(FontOptions(18.f, Font::bold));
         empty.setText("No stored recordings", dontSendNotification);
@@ -809,6 +1125,11 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         header.addColumn("Date", 3, 185);
         header.addColumn("Duration", 4, 90);
         header.addColumn("Delete", deleteColumn, 55, 55, 55, TableHeaderComponent::visible);
+        header.addColumn("Title", 6, 150);
+        header.addColumn("Size", 7, 80);
+        header.addColumn("Format / Archive", 8, 120);
+        header.addColumn("Tags", 9, 140, 30, -1, TableHeaderComponent::defaultFlags & ~TableHeaderComponent::visible);
+        header.moveColumn(6,0);
         header.setStretchToFitActive(true);
         header.setSortColumnId(3, false);
         finder.onClick = [this] { dismiss(); onFinder(); };
@@ -816,19 +1137,21 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         closeButton.onClick = [this] { dismiss(); };
         setAlwaysOnTop(true);
     }
-    void open(const sketch::Path &root, const sketch::Path &selected, bool ideas = false) {
+    void open(const sketch::Path &root, const sketch::Path &selected, const String &project) {
         current = selected;
-        shelfMode = ideas;
+        projectId = project;
+        projectOnly.setToggleState(true, dontSendNotification);
         showError({});
-        heading.setText(ideas ? "Infinity Shelf" : "Stored Recordings", dontSendNotification);
-        search.setVisible(ideas);
-        favorites.setVisible(ideas);
-        preferences.setVisible(!ideas);
-        auto &header = table.getHeader();
-        header.setColumnVisible(deleteColumn, !ideas);
-        header.setColumnName(1, ideas ? "Idea" : "Project");
-        header.setColumnName(2, ideas ? "Project / Track" : "Track");
         allRows.clear();
+        filterRows();
+        empty.setText("Loading recordings…", dontSendNotification);
+        resized();
+        enterModalState(false);
+        toFront(false);
+        const auto generation = ++scanGeneration;
+        auto safe = SafePointer<RecordingsTable>(this);
+        std::thread([root, safe, generation] {
+            std::vector<Row> result;
         std::error_code ec;
         for (auto it = std::filesystem::directory_iterator(root, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
@@ -844,6 +1167,14 @@ class RecordingsTable final : public Component, private TableListBoxModel {
             row.date = "Unknown";
             row.duration = "Unknown";
             try {
+                row.projectId = String(sketch::recordingProject(path));
+                const auto annotations=sketch::recordingAnnotations(path);
+                row.title=String(annotations.title);
+                row.tags=String(annotations.tags);
+                row.format=std::filesystem::exists(path/"media-v1.json") ? "WavPack float32" : "CAF float32";
+                auto media=sketch::currentMedia(path);
+                row.bytes=std::filesystem::file_size(media);
+                row.size=File::descriptionOfSizeInBytes(int64(row.bytes));
                 const auto info = inspect(path);
                 if (info.rate > 0) {
                     row.seconds = double(info.frames) / info.rate;
@@ -853,6 +1184,9 @@ class RecordingsTable final : public Component, private TableListBoxModel {
                     row.project = String(info.project);
                 if (!info.track.empty())
                     row.track = String(info.track);
+                if (row.title.isEmpty()) row.title=row.track;
+                if (annotations.favorite) row.title=String::fromUTF8("★ ")+row.title;
+                if (!annotations.projectName.empty()) row.project=String(annotations.projectName);
                 if (!info.createdUTC.empty())
                     row.created = Time::fromISO8601(String(info.createdUTC));
             } catch (const std::exception &) {
@@ -862,47 +1196,39 @@ class RecordingsTable final : public Component, private TableListBoxModel {
                 row.created = File(String(path.string())).getCreationTime();
             if (row.created != Time{})
                 row.date = row.created.formatted("%Y-%m-%d  %H:%M:%S");
-            if (!ideas) {
-                allRows.push_back(std::move(row));
-                continue;
-            }
-            try {
-                const auto info = inspect(path);
-                const File mediaRoot = File(String(path.string())).getChildFile("Media");
-                for (const auto &idea : readIdeas(path)) {
-                    auto entry = row;
-                    entry.idea = idea;
-                    entry.project = (idea.favorite ? String::fromUTF8("★ ") : "") + String(idea.title);
-                    entry.track = row.project + " / " + row.track;
-                    entry.seconds = double(idea.range.end - idea.range.first) / info.rate;
-                    entry.duration = clockTime(idea.range.end - idea.range.first, info.rate);
-                    entry.search = entry.project + " " + entry.track + " " + String(idea.tags);
-                    for (const auto &f : mediaRoot.findChildFiles(File::findFiles, false, "*.json")) {
-                        auto meta = JSON::parse(f);
-                        const auto frame = Frame(meta.getProperty("frame", meta.getProperty("requestFrame", -1)));
-                        if ((frame >= idea.range.first && frame < idea.range.end) ||
-                            std::find(idea.assets.begin(), idea.assets.end(), meta["id"].toString().toStdString()) != idea.assets.end())
-                            entry.search += " " + meta["source"].toString() + " " + meta["application"].toString();
-                    }
-                    allRows.push_back(std::move(entry));
-                }
-            } catch (const std::exception &) {}
+            result.push_back(std::move(row));
         }
-        filter();
-        resized();
-        enterModalState(false);
-        toFront(false);
-        if (shelfMode) search.grabKeyboardFocus(); else table.grabKeyboardFocus();
+            MessageManager::callAsync([safe, generation, result=std::move(result)]() mutable {
+                if (!safe || generation != safe->scanGeneration) return;
+                safe->allRows = std::move(result);
+                safe->empty.setText("No recordings in this scope. Uncheck the project filter to see legacy tapes.", dontSendNotification);
+                safe->filterRows();
+            });
+        }).detach();
+        table.grabKeyboardFocus();
+    }
+    void filterRows() {
+        rows.clear();
+        for (const auto &row : allRows)
+            if (!projectOnly.getToggleState() || row.projectId == projectId)
+                rows.push_back(row);
+        refreshRows();
     }
     void dismiss() {
         setVisible(false);
         exitModalState(0);
     }
+    void refreshRows() {
+        auto &header = table.getHeader();
+        sortOrderChanged(header.getSortColumnId(), header.isSortedForwards());
+        empty.setVisible(rows.empty());
+    }
     void recordingDeleted(const sketch::Path &path, const sketch::Path &selected) {
         current = selected;
         std::erase_if(allRows, [&](const Row &row) { return row.path == path; });
+        filterRows();
         showError({});
-        filter();
+        refreshRows();
     }
     void showError(const String &message) {
         error.setText(message, dontSendNotification);
@@ -921,18 +1247,17 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         closeButton.setBounds(top.removeFromRight(72));
         top.removeFromRight(8);
         finder.setBounds(top.removeFromRight(126));
-        if (!shelfMode) {
-            top.removeFromRight(8);
-            preferences.setBounds(top.removeFromRight(82));
-        }
+        top.removeFromRight(8);
+        preferences.setBounds(top.removeFromRight(82));
         heading.setBounds(top);
+        auto scope = area.removeFromTop(32);
+        libraryButton.setBounds(scope.removeFromRight(110));
+        scope.removeFromRight(8);
+        imagesButton.setBounds(scope.removeFromRight(85));
+        scope.removeFromRight(8);
+        projectButton.setBounds(scope.removeFromRight(90));
+        projectOnly.setBounds(scope);
         area.removeFromTop(8);
-        if (shelfMode) {
-            auto filters = area.removeFromTop(34);
-            favorites.setBounds(filters.removeFromRight(105));
-            search.setBounds(filters.reduced(3));
-            area.removeFromTop(8);
-        }
         if (error.isVisible())
             error.setBounds(area.removeFromBottom(28));
         table.setBounds(area);
@@ -944,22 +1269,17 @@ class Editor final : public AudioProcessorEditor, private Timer {
     Tape &t;
     Wave wave;
     MarkButton mark;
-    TextButton markBack{"MARK -10"}, markAhead{"MARK +2"}, backConfig{String::fromUTF8("▾")}, aheadConfig{String::fromUTF8("▾")};
     TextButton undo{"Undo"}, redo{"Redo"}, previousMark{"Previous"}, nextMark{"Next"}, previewMark{"Preview Mark"};
-    TextButton idea{"Save as Idea"}, shelf{"Infinity Shelf"}, editIdeaButton{"Edit Idea"};
-    std::optional<Idea> currentIdea;
     CapturePanel capture;
     TextButton snapshotButton{"SNAPSHOT"}, captureDisclosure{String::fromUTF8("▸ Video & Capture")};
     Label captureStatus;
     bool captureOpen = false;
     bool expandedHeight = false;
     int beforeCaptureHeight = 600;
-    Label markCount;
-    std::vector<Marker> scheduled;
     bool refreshEdits = true;
     TextButton folder{"Folder..."}, open{"Stored Recordings"}, save{"Save Selection"};
     TextButton drag{"Drag Audio into Project"}, timecode{"Default start 01:00:00"};
-    TextButton freeRecord{"Free Record"}, captureAction{"Arm"}, newRecording{"New Recording"};
+    TextButton freeRecord{"Free Record"}, newRecording{"New Recording"};
     TrashButton trash;
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
     std::unique_ptr<AlertWindow> markerDialog;
@@ -977,11 +1297,22 @@ class Editor final : public AudioProcessorEditor, private Timer {
     bool learningHotkey = false;
     bool settingsOpen = false;
     bool returnToRecordings = false;
-    ComboBox selectionMode;
     TooltipWindow tooltips{this};
     TextEditor label, session, maximumLength;
     Slider gain;
-    Label title, state, time, musical, track, detail, gainText, recordingRemaining;
+    Label title, state, time, track, detail, gainText, storageStatus;
+    TextButton storageSettings{"Storage..."};
+    std::unique_ptr<AlertWindow> storageDialog;
+    struct StorageView {
+        std::mutex mutex;
+        std::atomic<bool> running{false};
+        sketch::LibraryStorage stats;
+        String error;
+        sketch::Path root, current;
+        std::string project;
+    };
+    std::shared_ptr<StorageView> storageView = std::make_shared<StorageView>();
+    double nextStorageCheck = 0;
     InputMeter meter;
     TransportButton record{TransportKey::record, "Record"}, first{TransportKey::first, "Selection start"},
         back{TransportKey::back, "Back 5 seconds"}, play{TransportKey::play, "Play selection"},
@@ -1154,7 +1485,22 @@ class Editor final : public AudioProcessorEditor, private Timer {
         actions.addItem(String::fromUTF8("Notes and colour…"), onMarker([](Editor &editor, const Marker &item, const sketch::Path &path) {
             editor.editNotes(item, path);
         }));
+        actions.addItem("Add Screenshot / View Images", onMarker([](Editor &editor, const Marker &item, const sketch::Path &) {
+            editor.openImages(String(item.uuid));
+        }));
         return actions;
+    }
+    void openImages(const String &marker = {}) {
+        String recording;
+        try { if (!t.selected.empty()) recording = String(inspect(t.selected).id); } catch (...) {}
+        const String project(t.settings.projectId);
+        URL url("sketchtape-library://open");
+        url = url.withParameter("root", String(t.settings.root.string()))
+                 .withParameter("project", project).withParameter("projectName", String(t.settings.sessionLabel))
+                 .withParameter("recording", recording)
+                 .withParameter("imageTargetType", marker.isNotEmpty() ? "marker" : recording.isNotEmpty() ? "recording" : "project")
+                 .withParameter("imageTargetId", marker.isNotEmpty() ? marker : recording.isNotEmpty() ? recording : project);
+        if (!url.launchInDefaultBrowser()) message = "Open Sketch Tape Library.app once from Finder to register image actions.";
     }
     void showMarkerMenu(const Marker &marker, Point<int> screenPosition) {
         markerActions(marker, loaded).showMenuAsync(
@@ -1169,24 +1515,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         for (const auto &marker : wave.visibleMarks)
             menu.addSubMenu(String(marker.name) + String::fromUTF8("  ·  ") + timelineTime(marker.frame, wave.info.rate),
                             markerActions(marker, source));
-        for (const auto &marker : scheduled) {
-            const auto status = MarkState(marker.status);
-            const auto title = String(marker.name) + (status == MarkState::pending ? String::fromUTF8(" · Pending at ") +
-                timelineTime(marker.frame, wave.info.rate) : status == MarkState::unresolved ?
-                String::fromUTF8(" · Target not reached") : String::fromUTF8(" · Canceled"));
-            if (status == MarkState::pending) {
-                menu.addItem(title + " (Cancel)", [safe = Component::SafePointer<Editor>(this), source, id = marker.id] {
-                    if (!safe) return;
-                    try {
-                        cancelMarker(source, id);
-                        safe->refreshEdits = true;
-                        safe->message = "Scheduled marker canceled";
-                    } catch (const std::exception &e) { safe->message = e.what(); }
-                    safe->update();
-                });
-            } else menu.addItem(title, false, false, nullptr);
-        }
-        if (wave.visibleMarks.empty() && scheduled.empty()) menu.addItem("No markers", false, false, nullptr);
+        if (wave.visibleMarks.empty()) menu.addItem("No markers", false, false, nullptr);
         menu.addSeparator();
         menu.addItem(1001, "Newer markers", page > 0);
         menu.addItem(1002, "Older markers", page + 64 < wave.overviewMarks.size());
@@ -1285,14 +1614,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
             return {std::clamp<Frame>(r.first, 0, wave.info.frames), wave.info.frames};
         return r;
     }
-    void markNow(int measures = 0) {
+    void markNow() {
         try {
-            if (const auto result = t.addShiftedMarker(measures)) {
-                message = result->state == MarkState::pending ? "Pending at ~" : "Marker saved at ";
-                message += timelineTime(result->frame, wave.info.rate > 0 ? wave.info.rate : t.settings.rate, 3);
-                if (result->clamped) message += String::fromUTF8(" · Start of tape");
-                if (measures && result->source != TimingSource::host) message += String::fromUTF8(" · Estimated timing");
-            }
+            if (const auto frame = t.addMarker())
+                message = "Marker saved at " + timelineTime(*frame, wave.info.rate > 0 ? wave.info.rate : t.settings.rate, 3);
         } catch (const std::exception &e) { message = e.what(); }
         update();
     }
@@ -1304,58 +1629,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         } catch (const std::exception &e) { message = e.what(); }
         update();
         return true;
-    }
-    void configureOffset(bool positive) {
-        PopupMenu menu;
-        for (int n : {1, 2, 3, 4, 6, 8, 10, 12, 16, 24, 32, 64})
-            menu.addItem(n, String(n) + (n == 1 ? " measure" : " measures"), true,
-                         n == (positive ? t.forwardMeasures : t.backwardMeasures));
-        auto *button = positive ? &aheadConfig : &backConfig;
-        menu.addSeparator();
-        menu.addItem(100, String::fromUTF8("Fallback tempo and meter…"));
-        menu.showMenuAsync(PopupMenu::Options().withTargetComponent(button).withParentComponent(this),
-            [safe = Component::SafePointer<Editor>(this), positive](int n) {
-                if (!safe || !n) return;
-                if (n == 100) { safe->editFallback(); return; }
-                std::lock_guard lock(safe->t.controls);
-                (positive ? safe->t.forwardMeasures : safe->t.backwardMeasures) = n;
-                safe->update();
-            });
-    }
-    void editFallback() {
-        if (markerDialog) return;
-        markerDialog = std::make_unique<AlertWindow>("Fallback tempo and meter",
-            "Used for new tapes when Logic has no musical timing.", MessageBoxIconType::NoIcon);
-        auto *dialog = markerDialog.get();
-        addChildComponent(*dialog);
-        dialog->addTextEditor("bpm", String(t.settings.fallbackTempo, 2), "BPM");
-        dialog->addTextEditor("meter", String(t.settings.fallbackNumerator) + "/" +
-                              String(t.settings.fallbackDenominator), "Time signature");
-        dialog->addButton("Save", 1, KeyPress(KeyPress::returnKey));
-        dialog->addButton("Cancel", 0, KeyPress(KeyPress::escapeKey));
-        dialog->setCentrePosition(getLocalBounds().getCentre());
-        dialog->enterModalState(false, ModalCallbackFunction::create(
-            [safe = Component::SafePointer<Editor>(this)](int result) {
-                if (!safe) return;
-                auto dismissed = std::move(safe->markerDialog);
-                if (result != 1) return;
-                const auto text = dismissed->getTextEditorContents("bpm").trim();
-                const auto meter = StringArray::fromTokens(dismissed->getTextEditorContents("meter").trim(), "/", "");
-                const auto bpm = text.getDoubleValue();
-                const auto n = meter.size() == 2 ? meter[0].getIntValue() : 0;
-                const auto d = meter.size() == 2 ? meter[1].getIntValue() : 0;
-                if (!(bpm >= 20 && bpm <= 400) || !text.containsOnly("0123456789.") ||
-                    n < 1 || n > 32 || d < 1 || d > 32 || (d & (d - 1))) {
-                    safe->message = String::fromUTF8("Use 20–400 BPM and a meter such as 4/4 or 6/8");
-                } else {
-                    safe->t.settings.fallbackTempo = bpm;
-                    safe->t.settings.fallbackNumerator = n;
-                    safe->t.settings.fallbackDenominator = d;
-                    safe->message = "Fallback timing saved for new tapes";
-                }
-                safe->update();
-            }));
-        dialog->getTextEditor("bpm")->grabKeyboardFocus();
     }
     void navigateMarker(bool forward) {
         const auto cursor = t.playhead();
@@ -1371,9 +1644,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (cycle.cycle && !cycle.pending && cycle.range.end > cycle.range.first)
             t.range = cycle.range;
         else {
-            auto map = readMusicalMap(loaded);
-            t.range = {shiftMeasures(map, wave.info.rate, at, -2).frame,
-                       std::min(wave.info.frames, shiftMeasures(map, wave.info.rate, at, 2).frame)};
+            const auto padding = std::llround(4 * wave.info.rate);
+            t.range = {std::max<Frame>(0, at - padding), std::min(wave.info.frames, at + padding)};
         }
         if (t.range.end <= t.range.first) return;
         t.pin = -1;
@@ -1410,39 +1682,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
             }));
         dialog->getTextEditor("notes")->grabKeyboardFocus();
     }
-    void editIdea(std::optional<Idea> existing = {}) {
-        if (markerDialog || loaded.empty()) return;
-        const auto range = selection();
-        if (range.end <= range.first) return;
-        markerDialog = std::make_unique<AlertWindow>(existing ? "Edit Idea" : "Save as Idea",
-            "Save the selected range as a reference to the original tape.", MessageBoxIconType::NoIcon);
-        auto *dialog = markerDialog.get();
-        addChildComponent(*dialog);
-        dialog->addTextEditor("title", existing ? String(existing->title) : "", "Title");
-        dialog->addTextEditor("tags", existing ? String(existing->tags) : "", "Tags (comma separated)");
-        dialog->addComboBox("favorite", {"No", "Yes"}, "Favorite");
-        dialog->getComboBoxComponent("favorite")->setSelectedId(existing && existing->favorite ? 2 : 1);
-        dialog->addButton("Save", 1, KeyPress(KeyPress::returnKey));
-        dialog->addButton("Cancel", 0, KeyPress(KeyPress::escapeKey));
-        dialog->setCentrePosition(getLocalBounds().getCentre());
-        dialog->enterModalState(false, ModalCallbackFunction::create(
-            [safe = Component::SafePointer<Editor>(this), path = loaded, range, existing](int result) {
-                if (!safe) return;
-                auto dismissed = std::move(safe->markerDialog);
-                if (result != 1) return;
-                try {
-                    saveIdea(path, range, dismissed->getTextEditorContents("title").trim().toStdString(),
-                             dismissed->getTextEditorContents("tags").trim().toStdString(),
-                             dismissed->getComboBoxComponent("favorite")->getSelectedId() == 2,
-                             existing ? existing->id : std::string{});
-                    safe->message = "Idea saved";
-                    safe->refreshEdits = true;
-                } catch (const std::exception &e) { safe->message = e.what(); }
-                safe->update();
-            }));
-        dialog->getTextEditor("title")->grabKeyboardFocus();
-    }
-
     void pick(bool root) {
         picker = std::make_unique<FileChooser>(root ? "Recording destination" : "Open a recording folder",
                                                File(String(t.settings.root.string())));
@@ -1530,47 +1769,73 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 invalidate();
             }
         }
-        auto st = t.recorder.status();
-        static const char *names[] = {"Stopped", "Armed", "Recording", "Waiting", "Error"};
-        const bool audition = !t.recordingEngaged() && t.preview.playing;
-        state.setText(audition ? (t.preview.paused ? "Paused" : "Playing") : names[int(st)], dontSendNotification);
-        state.setColour(Label::textColourId, st == Status::error ? red : audition ? blue
-                                            : st == Status::recording || st == Status::waiting ? amber : mint);
-        record.setToggleState(t.recordingEngaged(), dontSendNotification);
-        record.setTooltip(t.recordingEngaged() ? (t.settings.follow ? "Disarm Recording" : "Stop recording")
-                          : t.settings.follow ? "Arm capture"
-                                              : "Start capture");
-
-        bool active = t.recorder.busy();
+        const auto clock = Time::getMillisecondCounterHiRes();
+        if (clock >= nextStorageCheck && !storageView->running.exchange(true)) {
+            nextStorageCheck = clock + 5000;
+            const auto root = t.settings.root, current = t.selected;
+            const auto project = t.settings.projectId;
+            std::thread([view=storageView,root,current,project] {
+                sketch::LibraryStorage stats;
+                String error;
+                try { stats = sketch::measureLibraryStorage(root,project,current); }
+                catch (const std::exception &e) { error=e.what(); }
+                { std::lock_guard lock(view->mutex); view->stats=stats; view->error=error; view->root=root; view->current=current; view->project=project; }
+                view->running=false;
+            }).detach();
+        }
+        {
+            std::lock_guard lock(storageView->mutex);
+            const auto &stats=storageView->stats;
+            const auto size=[](uint64_t value){ return File::descriptionOfSizeInBytes(int64(value)); };
+            if (storageView->root != t.settings.root || storageView->project != t.settings.projectId)
+                storageStatus.setText("Calculating storage…", dontSendNotification);
+            else if (storageView->error.isNotEmpty()) storageStatus.setText("Storage: " + storageView->error, dontSendNotification);
+            else {
+                String text;
+                if(t.recorder.busy()) text="Accepted ~"+size(uint64_t(t.recorder.elapsed())*t.settings.channels*4)+" | Committed "+size(uint64_t(t.recorder.committed())*t.settings.channels*4);
+                else text="Tape "+size(stats.currentBytes);
+                text+=" | Project "+size(stats.projectBytes)+" | Library "+size(stats.libraryBytes)+" | Free "+size(stats.availableBytes);
+                if(stats.availableBytes <= t.settings.criticalSpaceWarning) text="CRITICAL SPACE | "+text;
+                else if(stats.availableBytes <= t.settings.lowSpaceWarning) text="LOW SPACE | "+text;
+                storageStatus.setText(text,dontSendNotification);
+                storageStatus.setColour(Label::textColourId, stats.availableBytes<=t.settings.criticalSpaceWarning?red:stats.availableBytes<=t.settings.lowSpaceWarning?amber:muted);
+            }
+        }
+        const auto st = t.recorder.status();
+        const bool active = t.recorder.busy();
         const bool engaged = t.recordingEngaged();
+        const auto presentation = recordingPresentation(t.settings.follow, engaged, st);
+        const auto *playbackStatus = t.preview.playing
+            ? (t.preview.paused ? "Playback · Paused" : "Playback · Playing")
+            : "Playback · Stopped";
+        state.setText(String::fromUTF8(engaged || st == Status::error ? presentation.label : playbackStatus),
+                      dontSendNotification);
+        state.setColour(Label::textColourId, st == Status::error ? red : !engaged ? blue
+                        : presentation.indicator == RecordIndicator::recording ? red
+                        : presentation.indicator == RecordIndicator::waiting ? amber : muted);
+        record.setToggleState(engaged, dontSendNotification);
+        record.setRecordIndicator(presentation.indicator, (Time::getMillisecondCounter() / 600) % 2 == 0);
+        record.setTooltip(t.settings.follow ? (engaged ? "Disarm" : "Arm")
+                                            : (engaged ? "Pause" : "Record"));
         follow.setEnabled(!engaged);
         freeRecord.setEnabled(!engaged);
         follow.setToggleState(t.settings.follow, dontSendNotification);
         freeRecord.setToggleState(!t.settings.follow, dontSendNotification);
-        captureAction.setButtonText(engaged ? (t.settings.follow ? "Disarm Recording" : "Stop")
-                                           : (t.settings.follow ? "Arm" : "Record"));
-        captureAction.setTooltip(engaged ? "Stop capturing; keep this tape ready to resume"
-                                        : "Continue this tape, or start recording if there is no current tape");
         newRecording.setTooltip("Start a new tape with the current recording mode");
         const bool controlsVisible = !settingsOpen;
         const bool canTrash = controlsVisible && !engaged && !t.selected.empty();
         trash.setVisible(canTrash);
         trash.setEnabled(canTrash && !(job.valid() && preparedSource == t.selected));
         capture.setVisible(controlsVisible && captureOpen);
-        capture.selectIdea(currentIdea);
         capture.tick();
         wave.snapshots = capture.snapshotPositions();
         captureStatus.setText(captureOpen ? String() : capture.compactStatus(), dontSendNotification);
         captureStatus.setTooltip(capture.compactStatus());
         snapshotButton.setEnabled(!t.selected.empty());
-        bool layoutChanged = follow.isVisible() != (controlsVisible && !engaged);
-        follow.setVisible(controlsVisible && !engaged);
-        freeRecord.setVisible(controlsVisible && !engaged);
         if (!label.hasKeyboardFocus(true) && t.settings.label.empty())
             label.setText(t.hostName.empty() ? "Track" : String(t.hostName), false);
         if (!session.hasKeyboardFocus(true) && t.settings.sessionLabel.empty())
             session.setText("Untitled Project", false);
-        if (layoutChanged) resized();
         folderPath.setText(String(t.settings.root.string()), dontSendNotification);
         folderPath.setTooltip(String(t.settings.root.string()));
         maximumLength.setEnabled(!active);
@@ -1584,7 +1849,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         track.setText(t.hostName.empty() ? "Track" : String(t.hostName), dontSendNotification);
         if (t.selected != loaded) {
             loaded = t.selected;
-            currentIdea.reset();
             page = 0;
             wave.info = {};
             wave.view = {};
@@ -1592,8 +1856,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
             wave.overviewMarks.clear();
             overviewMarkerBytes = 0;
             refreshEdits = true;
-            scheduled.clear();
-            try { if (!loaded.empty()) recoverPendingMarks(loaded); } catch (const std::exception &) {}
             invalidate();
         }
         try {
@@ -1605,7 +1867,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 const auto metadata = std::filesystem::last_write_time(loaded / "edits-v1.json", markerError);
                 if (refreshEdits || bytes != overviewMarkerBytes || metadata != overviewMarkerMetadata) {
                     wave.overviewMarks = namedMarkers(loaded, 0, SIZE_MAX);
-                    scheduled = pendingMarkers(loaded);
                     const auto [canUndo, canRedo] = markerHistory(loaded);
                     undo.setEnabled(canUndo);
                     redo.setEnabled(canRedo);
@@ -1638,50 +1899,27 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 message = String(e.what()) + "  |  Choose the recording folder in Settings, then select a Stored Recording";
         }
         const bool hasTape = !loaded.empty() && wave.info.frames > 0;
-        markBack.setEnabled(mark.isEnabled());
-        markAhead.setEnabled(engaged && t.selected == t.recorder.folder() && t.recorder.elapsed() > 0);
-        markBack.setButtonText("MARK -" + String(t.backwardMeasures));
-        markAhead.setButtonText("MARK +" + String(t.forwardMeasures));
-        undo.setButtonText(engaged ? "Undo Last Mark" : "Undo");
-        for (auto *c : std::initializer_list<Component *>{&first, &back, &play, &pause, &forward, &last,
-                                                         &loop, &gain, &gainText, &previousMark, &nextMark, &previewMark,
-                                                         &redo, &idea, &editIdeaButton})
-            c->setVisible(controlsVisible && !engaged);
+        const bool showPlayback = controlsVisible && !engaged;
+        const bool layoutChanged = play.isVisible() != showPlayback;
+        for (auto *c : std::initializer_list<Component *>{&first, &back, &play, &pause, &stop, &forward, &last,
+                                                         &loop, &gain, &gainText, &previousMark, &nextMark,
+                                                         &previewMark, &undo, &redo})
+            c->setVisible(showPlayback);
+        if (layoutChanged) resized();
         if (!hasTape) { undo.setEnabled(false); redo.setEnabled(false); }
         previousMark.setEnabled(!wave.overviewMarks.empty());
         nextMark.setEnabled(!wave.overviewMarks.empty());
         previewMark.setEnabled(hasTape);
-        idea.setEnabled(selection().end > selection().first);
-        editIdeaButton.setEnabled(currentIdea.has_value() && idea.isEnabled());
-        int waiting = 0, unresolved = 0;
-        for (const auto &m : scheduled) {
-            waiting += m.status == int(MarkState::pending);
-            unresolved += m.status == int(MarkState::unresolved);
-        }
-        markCount.setText(String(wave.overviewMarks.size()) + " marks" +
-                          (waiting ? String::fromUTF8(" · ") + String(waiting) + " pending" : "") +
-                          (unresolved ? String::fromUTF8(" · ") + String(unresolved) + " not reached" : ""), dontSendNotification);
         timecode.setButtonText("Default start " + originLabel(t.timecodeOrigin));
         timecode.setEnabled(!job.valid());
         auto rate = wave.info.rate;
         auto frames = active ? t.recorder.elapsed() : wave.info.frames;
         String counter = clockTime(frames, active ? t.settings.rate : rate);
-        String remaining;
         if (active && t.minutes > 0)
-            remaining = clockTime(std::max<Frame>(0, std::llround(t.minutes * 60 * t.settings.rate) - frames),
-                                  t.settings.rate) + " left";
-        recordingRemaining.setText(remaining, dontSendNotification);
+            counter += "/" + clockTime(std::max<Frame>(0, std::llround(t.minutes * 60 * t.settings.rate) - frames),
+                                       t.settings.rate);
         time.setText(counter, dontSendNotification);
-        double ppq = t.beat.load(), down = t.bar.load();
-        int den = t.meterDen.load();
-        musical.setText(
-            std::isfinite(ppq)
-                ? ("PPQ " + String(ppq, 2) +
-                   (std::isfinite(down) && den > 0 ? "   Beat " + String(1 + (ppq - down) * den / 4, 2) : ""))
-                : "",
-            dontSendNotification);
         detail.setText(st == Status::error    ? String(t.recorder.error())
-                       : !t.markerError.empty() ? String(t.markerError)
                        : t.preview.readFailed ? "Preview read failed"
                                               : message,
                        dontSendNotification);
@@ -1691,7 +1929,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         pause.setEnabled(t.preview.playing && !t.recordingEngaged());
         loop.setEnabled(!t.recordingEngaged());
         gain.setEnabled(!t.recordingEngaged());
-        stop.setEnabled(t.recordingEngaged() || t.preview.playing || t.preview.position >= 0);
+        stop.setEnabled(t.preview.playing || t.preview.position >= 0);
         if (wave.surface.isVisible() && (t.range.first != selectionAtStart.first ||
                                          t.range.end != selectionAtStart.end || t.pin != preparedPin))
             invalidate();
@@ -1706,12 +1944,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
         setWantsKeyboardFocus(true);
         setResizable(true, true);
         setResizeLimits(740, 480, 1280, 860);
-        show(wave, title, state, time, musical, track, detail, record, mark, open, first, back,
-             play, pause, stop, forward, last, loop, publisher, save, drag, follow, freeRecord, captureAction, newRecording, settingsButton,
-             markersButton, label, session, gain, meter, gainText, selectionMode,
-             recordingRemaining, markBack, markAhead, backConfig, aheadConfig, undo, redo, previousMark,
-             nextMark, previewMark, markCount, idea, shelf, editIdeaButton, snapshotButton,
-             captureDisclosure, captureStatus, trash);
+        show(wave, title, state, time, track, detail, record, mark, open, first, back,
+             play, pause, stop, forward, last, loop, publisher, save, drag, follow, freeRecord, newRecording, settingsButton,
+             markersButton, label, session, gain, meter, gainText, undo, redo, previousMark,
+             nextMark, previewMark, snapshotButton, captureDisclosure, captureStatus, trash);
         addChildComponent(capture);
         captureStatus.setColour(Label::textColourId, muted);
         captureStatus.setFont(FontOptions(13.f));
@@ -1735,7 +1971,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         gainText.setText("Level", dontSendNotification);
         title.setText("Sketch Tape", dontSendNotification);
         title.setFont(FontOptions(24.f, Font::bold));
-        time.setFont(FontOptions(Font::getDefaultMonospacedFontName(), 22.f, Font::plain));
         mark.setColour(TextButton::buttonColourId, amber);
         mark.setColour(TextButton::textColourOffId, background);
         record.onClick = [this] {
@@ -1743,7 +1978,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
             message.clear();
             update();
         };
-        captureAction.onClick = record.onClick;
         newRecording.onClick = [this] {
             t.newRecording();
             message.clear();
@@ -1761,37 +1995,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
             } catch (const std::exception &) {}
             requestDelete(t.selected, description);
         };
-        captureAction.setTitle("Recording action");
         newRecording.setTitle("New Recording");
         mark.onClick = [this] { markNow(); };
-        markBack.setTitle("Backward marker");
-        markAhead.setTitle("Forward marker");
-        markBack.onClick = [this] { markNow(-t.backwardMeasures); };
-        markAhead.onClick = [this] { markNow(t.forwardMeasures); };
-        backConfig.onClick = [this] { configureOffset(false); };
-        aheadConfig.onClick = [this] { configureOffset(true); };
-        backConfig.setTooltip("Set backward offset in measures");
-        aheadConfig.setTooltip("Set forward offset in measures");
         undo.onClick = [this] { history(false); };
         redo.onClick = [this] { history(true); };
         previousMark.onClick = [this] { navigateMarker(false); };
         nextMark.onClick = [this] { navigateMarker(true); };
         previewMark.onClick = [this] { previewPassage(t.playhead()); };
-        idea.onClick = [this] { editIdea(); };
-        editIdeaButton.onClick = [this] {
-            if (!currentIdea) return;
-            try {
-                for (const auto &item : readIdeas(loaded)) {
-                    if (item.id != currentIdea->id) continue;
-                    editIdea(item);
-                    return;
-                }
-                currentIdea.reset();
-                message = "This Idea is no longer saved";
-                update();
-            } catch (const std::exception &e) { message = e.what(); update(); }
-        };
-        shelf.onClick = [this] { recordings.open(t.settings.root, t.selected, true); };
         follow.setClickingTogglesState(true);
         freeRecord.setClickingTogglesState(true);
         freeRecord.setTitle("Free recording mode");
@@ -1835,6 +2045,55 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         maximumLength.onReturnKey = commitLength;
         maximumLength.onFocusLost = commitLength;
+        addAndMakeVisible(storageStatus);
+        storageStatus.setFont(FontOptions(11.f));
+        storageStatus.setTooltip("Accepted audio is an estimate, not a disk commitment. Project and library totals refresh every five seconds on a worker. Free space is measured on the recording volume.");
+        addAndMakeVisible(storageSettings);
+        storageSettings.onClick = [this] {
+            if (storageDialog)
+                return;
+            constexpr auto bytesPerGiB = 1ull << 30;
+            storageDialog = std::make_unique<AlertWindow>(
+                "Storage protection", "Thresholds in GiB. The hard reserve applies to the next recording.",
+                MessageBoxIconType::NoIcon);
+            auto &dialog = *storageDialog;
+            // Keep input inside the host's plug-in view.
+            addChildComponent(dialog);
+            {
+                std::lock_guard lock(t.controls);
+                dialog.addTextEditor("warning", String(double(t.settings.lowSpaceWarning) / bytesPerGiB),
+                                     "Low-space warning");
+                dialog.addTextEditor("critical", String(double(t.settings.criticalSpaceWarning) / bytesPerGiB),
+                                     "Critical warning");
+                dialog.addTextEditor("reserve", String(double(t.settings.reserve) / bytesPerGiB),
+                                     "Hard reserve (minimum 0.0625 GiB)");
+            }
+            dialog.addButton("Save", 1, KeyPress(KeyPress::returnKey));
+            dialog.addButton("Cancel", 0, KeyPress(KeyPress::escapeKey));
+            dialog.setCentrePosition(getLocalBounds().getCentre());
+            dialog.enterModalState(false, ModalCallbackFunction::create(
+                [safe = SafePointer<Editor>(this)](int result) {
+                    if (!safe)
+                        return;
+                    auto dismissed = std::move(safe->storageDialog);
+                    if (result != 1)
+                        return;
+                    const auto warning = dismissed->getTextEditorContents("warning").getDoubleValue();
+                    const auto critical = dismissed->getTextEditorContents("critical").getDoubleValue();
+                    const auto reserve = dismissed->getTextEditorContents("reserve").getDoubleValue();
+                    if (!std::isfinite(warning) || !std::isfinite(critical) || !std::isfinite(reserve) ||
+                        reserve < .0625 || warning > 1024 || critical < reserve || warning < critical) {
+                        safe->message = "Invalid storage thresholds: warning >= critical >= reserve >= 0.0625 GiB.";
+                        return;
+                    }
+                    std::lock_guard lock(safe->t.controls);
+                    safe->t.settings.lowSpaceWarning = uint64_t(warning * bytesPerGiB);
+                    safe->t.settings.criticalSpaceWarning = uint64_t(critical * bytesPerGiB);
+                    safe->t.settings.reserve = uint64_t(reserve * bytesPerGiB);
+                    safe->t.updateHostDisplay();
+                }));
+            dialog.getTextEditor("warning")->grabKeyboardFocus();
+        };
         addChildComponent(recordings);
         open.onClick = [this] {
             sketch::Path root, selected;
@@ -1843,13 +2102,30 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 root = t.settings.root;
                 selected = t.selected;
             }
-            recordings.open(root, selected);
+            recordings.open(root, selected, String(t.settings.projectId));
+        };
+        recordings.onProject = [this](const String &id, const String &name) {
+            std::lock_guard lock(t.controls);
+            t.settings.projectId = id.toStdString();
+            if (name.isNotEmpty()) { t.settings.sessionLabel = name.toStdString(); session.setText(name, false); }
+            message = "Project association saved for new recordings. Existing tapes keep their association.";
+            t.updateHostDisplay();
+        };
+        recordings.onImages = [this] { std::lock_guard lock(t.controls); openImages(); };
+        recordings.onLibrary = [this] {
+            std::lock_guard lock(t.controls);
+            String id;
+            try { if (!t.selected.empty()) id = String(inspect(t.selected).id); } catch (...) {}
+            URL url("sketchtape-library://open");
+            url = url.withParameter("root", String(t.settings.root.string()))
+                     .withParameter("project", String(t.settings.projectId)).withParameter("recording", id);
+            if (!url.launchInDefaultBrowser())
+                message = "Open Sketch Tape Library.app once from Finder to register it, then try again.";
         };
         recordings.onSelect = [this](const sketch::Path &path) {
             std::lock_guard lock(t.controls);
             t.preview.stop();
             t.selected = path;
-            currentIdea.reset();
             t.range = {};
             t.pin = -1;
             message.clear();
@@ -1861,23 +2137,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         recordings.onSettings = [this] {
             returnToRecordings = true;
             settingsButton.onClick();
-        };
-        recordings.onIdea = [this](const sketch::Path &path, const Idea &item) {
-            std::lock_guard lock(t.controls);
-            try {
-                t.preview.stop();
-                t.selected = path;
-                t.range = item.range;
-                t.pin = -1;
-                invalidate();
-                update();
-                currentIdea = item;
-                t.preview.position = item.range.first;
-                if (!t.recordingEngaged() && wave.info.rate == t.getSampleRate())
-                    t.preview.play(path, wave.info, item.range, item.range.first);
-                message = String(item.title);
-            } catch (const std::exception &e) { message = e.what(); }
-            update();
         };
         recordings.onFinder = [this] {
             std::lock_guard lock(t.controls);
@@ -1938,14 +2197,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         gain.setTextBoxStyle(Slider::NoTextBox, false, 0, 0);
         gain.onValueChange = [this] { t.preview.gain = float(gain.getValue()); };
 
-        selectionMode.addItem("Measures", 1);
-        selectionMode.addItem("Time", 2);
-        selectionMode.setSelectedId(1, dontSendNotification);
-        selectionMode.setTitle("Waveform selection units");
-        selectionMode.setTooltip("Measures snaps selection edges to available measure starts.\n"
-                                 "~ indicates an estimated measure number. Time shows elapsed tape time and "
-                                 "allows free selection.");
-        selectionMode.onChange = [this] { wave.setMeasureMode(selectionMode.getSelectedId() == 1); };
         wave.changed = [this] {
             invalidate();
             message = timelineTime(t.range.first, wave.info.rate) + " - " +
@@ -1984,8 +2235,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         stop.onClick = [this] {
             std::lock_guard lock(t.controls);
             const auto head = t.playhead();
-            if (t.recordingEngaged())
-                t.toggleRecording();
             t.preview.stop();
             t.preview.position = head;
             update();
@@ -2000,14 +2249,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
                               wave.info.track) +
                    "_" + std::to_string(r.first) + "-" + std::to_string(r.end);
         };
-        drag.onClick = [this, exportName] {
+        auto startDrag = [this, exportName] {
+            prepare(t.selected / "Exports" / (exportName() + "_" + uuid().substr(0, 8) + ".wav"), false);
+        };
+        drag.setTooltip("Hold the highlighted selection, or drag it past its edges. "
+                        "Drag up or down off the waveform to pick up the current selection.");
+        drag.onClick = [this, startDrag] {
             if (wave.surface.isVisible()) {
                 invalidate();
                 message = "";
                 return;
             }
-            prepare(t.selected / "Exports" / (exportName() + "_" + uuid().substr(0, 8) + ".wav"), false);
+            startDrag();
         };
+        wave.armExport = startDrag;
         save.onClick = [this, exportName] {
             picker = std::make_unique<FileChooser>(
                 "Save Selection", File(String((t.selected / (exportName() + ".wav")).string())), "*.wav");
@@ -2111,12 +2366,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
             if (!settingsOpen && std::exchange(returnToRecordings, false))
                 open.onClick();
         };
-        recordingRemaining.setColour(Label::textColourId, muted);
         state.setFont(FontOptions(14.f, Font::bold));
         track.setColour(Label::textColourId, muted);
-        musical.setColour(Label::textColourId, muted);
         detail.setColour(Label::textColourId, muted);
-        time.setFont(FontOptions(Font::getDefaultMonospacedFontName(), 20.f, Font::plain));
+        time.setFont(FontOptions(Font::getDefaultMonospacedFontName(), 24.f, Font::bold));
         setSize(960, 600);
         update();
         startTimerHz(5);
@@ -2133,7 +2386,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             updateHotkeyButton();
             return true;
         }
-        if (hasKeyboardFocus(true) && !settingsOpen && !getCurrentlyModalComponent() &&
+        if (hasKeyboardFocus(true) && !settingsOpen && !t.recordingEngaged() && !getCurrentlyModalComponent() &&
             !dynamic_cast<TextEditor *>(getCurrentlyFocusedComponent()) &&
             (k.isKeyCode('z') || k.isKeyCode('Z')) && k.getModifiers().isCommandDown() &&
             !k.getModifiers().isAltDown() && !k.getModifiers().isCtrlDown())
@@ -2156,7 +2409,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         g.fillAll(background);
         if (!settingsOpen) {
             g.setColour(panel);
-            g.fillRoundedRectangle(12.f, 98.f, float(getWidth() - 24), 88.f, radius);
+            g.fillRoundedRectangle(12.f, 98.f, float(getWidth() - 24), 94.f, radius);
         }
     }
     void resized() override {
@@ -2171,7 +2424,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         place(r, title, 150);
         place(r, publisher, 90);
         place(r, track, 100);
-        place(r, state, 85);
         time.setJustificationType(Justification::centredRight);
         settingsButton.setBounds(r.removeFromRight(110).reduced(3, 0));
         time.setBounds(r);
@@ -2180,32 +2432,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
         place(r, label, 150);
 
         place(r, open, 145);
-        musical.setJustificationType(Justification::centredRight);
-        musical.setBounds(r);
-        r = row(32);
-        if (!t.recordingEngaged()) {
-            place(r, follow, 140);
-            place(r, freeRecord, 105);
-        }
-        place(r, captureAction, 110);
+        place(r, state, 215);
+        r = row(38);
+        place(r, follow, 140);
+        place(r, freeRecord, 105);
+        place(r, record, 50);
         place(r, newRecording, 124);
         meter.setBounds(r.removeFromLeft(24).reduced(4, 2));
-        place(r, markCount, 215);
-        recordingRemaining.setBounds(r);
+        place(r, storageSettings, 100);
         r = row(44);
-        const int pad = (r.getWidth() - 64) / 3;
-        place(r, markBack, pad);
-        place(r, backConfig, 32);
-        place(r, mark, pad);
-        place(r, markAhead, pad);
-        place(r, aheadConfig, 32);
-        r = row(32);
-        if (t.recordingEngaged()) {
-            place(r, undo, 132);
-            place(r, record, 36);
-            place(r, stop, 36);
-        } else {
-            for (auto *button : {&first, &back, &forward, &last, &stop, &play, &record, &pause})
+        storageStatus.setBounds(r.removeFromBottom(14));
+        mark.setBounds(r.withSizeKeepingCentre((r.getWidth() - 64) / 3 - 6, r.getHeight()));
+        if (!t.recordingEngaged()) {
+            r = row(32);
+            for (auto *button : {&first, &back, &forward, &last, &stop, &play, &pause})
                 place(r, *button, 32);
             place(r, loop, 112);
             place(r, gainText, 42);
@@ -2227,16 +2467,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
         captureStatus.setBounds(captureRow);
         wave.setBounds(area.reduced(0, 4));
         r = bottom.removeFromTop(32);
-        place(r, selectionMode, 106);
         place(r, markersButton, 83);
         if (!t.recordingEngaged()) {
             place(r, previousMark, 70);
             place(r, nextMark, 56);
             place(r, previewMark, 100);
-            place(r, idea, 100);
         }
-        place(r, shelf, 107);
-        if (!t.recordingEngaged()) place(r, editIdeaButton, 85);
         bottom.removeFromTop(12);
         r = bottom.removeFromTop(32);
         place(r, drag, 185);

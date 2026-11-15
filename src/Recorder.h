@@ -23,12 +23,13 @@ struct Timing {
 };
 struct Settings {
     Path root;
-    std::string label, sessionLabel, sessionId, instanceId;
+    std::string label, sessionLabel, sessionId, instanceId, projectId;
     double rate = 48000;
     int channels = 2;
     Frame cap = 0;
     bool follow = false;
     uint64_t reserve = 512ull << 20;
+    uint64_t lowSpaceWarning = 20ull << 30, criticalSpaceWarning = 5ull << 30;
     double fallbackTempo = 120;
     int fallbackNumerator = 4, fallbackDenominator = 4;
 };
@@ -66,7 +67,6 @@ struct Marker {
     size_t id = 0; // One-based append ordinal; repeated frame positions remain distinct.
     Frame frame = 0;
     std::string name, uuid, notes, colour;
-    int status = 0;
 };
 std::vector<Marker> namedMarkers(const Path &, size_t skip = 0, size_t count = 64);
 void renameMarker(const Path &, size_t id, const std::string &name);

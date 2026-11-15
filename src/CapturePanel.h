@@ -8,7 +8,6 @@ class CapturePanel final : public juce::Component {
     ~CapturePanel() override;
     void snapshot();
     void tick();
-    void selectIdea(const std::optional<sketch::Idea> &idea) { selectedIdea = idea; }
     void expanded(bool);
     std::vector<std::pair<sketch::Frame, juce::String>> snapshotPositions() const;
     void showSnapshot(const juce::String &id);
@@ -54,7 +53,6 @@ class CapturePanel final : public juce::Component {
     juce::var displays, cameras, windows;
     juce::String requestId, responseId, lastCommand, message;
     juce::String selectedWindow;
-    std::optional<sketch::Idea> selectedIdea;
     juce::Time lastPreviewWrite;
     juce::int64 window = 0, windowPID = 0;
     bool isRecording = false, wasAvailable = false, isExporting = false, cameraPreviewing = false;

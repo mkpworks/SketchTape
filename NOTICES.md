@@ -7,3 +7,10 @@ The JUCE 9 EULA reviewed on November 6, 2026 lists Starter as free with an annua
 **CMake 3.31.8.** The macOS universal archive is a build tool staged inside the workspace. Its copyright notice is under `notices/`, and its third-party notices remain with the distribution in `deps/`. [Kitware release](https://github.com/Kitware/CMake/releases/tag/v3.31.8)
 
 **Apple platform components.** Xcode, its SDK, the system C++ runtime, AudioToolbox, AppKit and Foundation are Apple platform dependencies. Local ad hoc signing supports testing. Public Developer ID signing and notarization are separate distribution steps.
+
+## WavPack 5.8.1
+
+The portable PCM encoder/decoder is statically linked from `third_party/wavpack`.
+Source: https://www.wavpack.com/wavpack-5.8.1.tar.xz
+License: BSD, reproduced in `third_party/wavpack/COPYING`.
+Source archive SHA-256 and local build details: `third_party/wavpack/ORIGIN.md`.

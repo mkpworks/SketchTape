@@ -1,3 +1,4 @@
+#include "MusicalMap.h"
 #include "CapturePanel.h"
 #include "Theme.h"
 #include <fstream>
@@ -318,37 +319,19 @@ void CapturePanel::browseMedia() {
             if (safe) safe->clearMedia();
         });
         if (items.empty()) m.addItem("No saved media for this tape", false, false, nullptr);
-        std::vector<std::string> linkedAssets;
-        if (selectedIdea)
-            for (const auto &idea : readIdeas(t.selected))
-                if (idea.id == selectedIdea->id) linkedAssets = idea.assets;
         const auto rate = t.selected.empty() ? 0 : inspect(t.selected).rate;
         for (const auto &asset : items) {
             const auto position = asset.frame < 0 ? String() :
                 String::fromUTF8(" · ") + String(double(asset.frame) / rate, 2) + " s";
-            const bool linked = std::find(linkedAssets.begin(), linkedAssets.end(), asset.id.toStdString()) != linkedAssets.end();
             const auto label = (asset.kind == "snapshot" ? "Snapshot" : asset.kind == "camera" ? "Camera" : "Desktop") +
-                               position + String::fromUTF8(" · ") + asset.source + (linked ? String::fromUTF8(" · In Idea") : "") +
+                               position + String::fromUTF8(" · ") + asset.source +
                                (asset.file.existsAsFile() ? "" : " (Missing)");
             auto show = [safe = Component::SafePointer<CapturePanel>(this), tape = t.selected, asset] {
                 if (!safe || tape != safe->t.selected) return;
                 try { safe->openMedia(asset); }
                 catch (const std::exception &e) { safe->message = e.what(); }
             };
-            if (selectedIdea) {
-                PopupMenu actions;
-                actions.addItem("View", show);
-                actions.addItem(linked ? "Remove from Idea" : "Attach to Idea",
-                    [safe = Component::SafePointer<CapturePanel>(this), tape = t.selected,
-                     id = selectedIdea->id, asset, linked] {
-                        if (!safe || tape != safe->t.selected) return;
-                        try {
-                            linkIdeaAsset(tape, id, asset.id.toStdString(), !linked);
-                            safe->message = linked ? "Attachment removed from Idea" : "Media attached to Idea";
-                        } catch (const std::exception &e) { safe->message = e.what(); }
-                    });
-                m.addSubMenu(label, actions);
-            } else m.addItem(label, show);
+            m.addItem(label, show);
         }
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(review).withParentComponent(getParentComponent()),
                         [](int) {});

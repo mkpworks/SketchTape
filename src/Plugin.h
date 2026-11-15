@@ -3,7 +3,7 @@
 #include "MarkerEdits.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
-class Tape final : public juce::AudioProcessor, private juce::Timer {
+class Tape final : public juce::AudioProcessor {
   public:
     Tape();
     ~Tape() override;
@@ -26,12 +26,9 @@ class Tape final : public juce::AudioProcessor, private juce::Timer {
     void trashRecording(const sketch::Path &);
     bool recordingEngaged() const { return recorder.busy() && !recorder.isPaused(); }
     std::optional<sketch::Frame> addMarker();
-    std::optional<sketch::MarkResult> addShiftedMarker(int measures);
     bool editHistory(bool redo);
-    std::string markerError;
     juce::String videoMode = "desktop", desktopMode = "region", cameraDevice;
     juce::int64 captureDisplay = 0;
-    int backwardMeasures = 10, forwardMeasures = 2;
     void setMarkerMidiDevice(juce::String id);
     juce::String getMarkerMidiDevice();
     bool isPreviewOnlyPlaying() const {
@@ -86,17 +83,10 @@ class Tape final : public juce::AudioProcessor, private juce::Timer {
     juce::KeyPress markerHotkey;
     uint64_t markerRevision = 0;
     double minutes = 60, timecodeOrigin = 3600;
-    std::atomic<double> beat{NAN}, bar{NAN};
-    std::atomic<int> meterNum{0}, meterDen{0};
 
   private:
     struct MidiMarkerDispatch;
     void processMidiMarks();
-    void timerCallback() override;
-    void stopRecorder();
-    void settlePending(bool ended);
-    bool trackingPending = false;
-    std::vector<sketch::Frame> pendingStops;
     std::atomic<bool> hostTransportStopped{false};
     juce::String markerMidiDevice;
     std::shared_ptr<MidiMarkerDispatch> midiDispatch;

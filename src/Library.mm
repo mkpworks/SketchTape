@@ -1,0 +1,1084 @@
+#include "Library.h"
+#include "MarkerEdits.h"
+#include "Media.h"
+#include "MusicAutomation.h"
+#include "MusicalMap.h"
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <set>
+#include <sqlite3.h>
+#include <stdexcept>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace sketch {
+static thread_local MusicScriptRunner musicTestRunner;
+void setMusicScriptRunnerForTesting(MusicScriptRunner runner) {
+    musicTestRunner = std::move(runner);
+}
+namespace {
+namespace fs = std::filesystem;
+NSString *ns(const std::string &s) {
+    return [NSString stringWithUTF8String:s.c_str()] ?: @"";
+}
+std::string utf(NSString *s) {
+    return s.UTF8String ?: "";
+}
+void require(bool ok, const char *message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+NSString *string(id value) {
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+NSString *now() {
+    return [NSISO8601DateFormatter stringFromDate:NSDate.date
+                                         timeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]
+                                    formatOptions:NSISO8601DateFormatWithInternetDateTime];
+}
+NSData *encode(id object) {
+    NSError *error = nil;
+    auto data = [NSJSONSerialization dataWithJSONObject:object options:NSJSONWritingSortedKeys error:&error];
+    require(data != nil, "Cannot serialize library metadata");
+    return data;
+}
+NSDictionary *read(const Path &path, bool optional = false) {
+    if (optional && !fs::exists(path))
+        return @{};
+    require(!fs::is_symlink(path) && fs::file_size(path) <= (16ull << 20),
+            "Unsafe or oversized library metadata file");
+    auto data = [NSData dataWithContentsOfFile:ns(path.string())];
+    auto object = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    require([object isKindOfClass:NSDictionary.class], "Missing or invalid library metadata");
+    return object;
+}
+struct Lock {
+    int fd = -1;
+    Lock(const Path &path, bool directory = false, bool shared = false) {
+        fd = open(path.c_str(),
+                  (directory ? O_RDONLY | O_DIRECTORY : O_CREAT | O_RDWR) | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0 || flock(fd, ((directory || shared) ? LOCK_SH : LOCK_EX) | LOCK_NB)) {
+            if (fd >= 0)
+                close(fd);
+            throw std::runtime_error("Library item is busy or unavailable; retry the operation");
+        }
+    }
+    ~Lock() {
+        close(fd);
+    }
+};
+void durableWrite(const Path &path, NSDictionary *object) {
+    auto data = encode(object);
+    auto temp = path.parent_path() / (".library-" + uuid() + ".tmp");
+    int fd = open(temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    require(fd >= 0, "Cannot create metadata temporary file");
+    bool ok = true;
+    size_t offset = 0;
+    while (offset < data.length) {
+        auto n = write(fd, (const char *)data.bytes + offset, data.length - offset);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        offset += size_t(n);
+    }
+    ok = fsync(fd) == 0 && ok;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(temp.c_str(), path.c_str()) != 0) {
+        fs::remove(temp);
+        throw std::runtime_error("Cannot durably publish library metadata");
+    }
+    int dir = open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir < 0)
+        throw std::runtime_error("Cannot flush metadata directory");
+    ok = fsync(dir) == 0;
+    close(dir);
+    require(ok, "Cannot flush metadata directory");
+}
+NSDictionary *metadata(const Path &path) {
+    auto d = read(path / "library-v1.json", true);
+    if (d.count) {
+        require([d[@"version"] isKindOfClass:NSNumber.class] && [d[@"version"] intValue] == 1,
+                "Unsupported library metadata version");
+        for (NSString *key in @[
+                 @"recordingId", @"title", @"notes", @"status", @"projectId", @"projectName", @"artist",
+                 @"updatedUTC"
+             ])
+            require(!d[key] || [d[key] isKindOfClass:NSString.class], "Invalid annotation field");
+        require(!d[@"revision"] || [d[@"revision"] isKindOfClass:NSNumber.class],
+                "Invalid annotation revision");
+        require(!d[@"favorite"] || [d[@"favorite"] isKindOfClass:NSNumber.class], "Invalid favorite");
+        if (d[@"tags"]) {
+            require([d[@"tags"] isKindOfClass:NSArray.class], "Invalid tags");
+            for (id tag in d[@"tags"])
+                require([tag isKindOfClass:NSString.class], "Invalid tag");
+        }
+    }
+    return d;
+}
+struct Statement {
+    sqlite3_stmt *stmt = nullptr;
+    Statement(sqlite3 *db, const char *sql) {
+        require(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK, sqlite3_errmsg(db));
+    }
+    ~Statement() {
+        sqlite3_finalize(stmt);
+    }
+    void bind(int i, NSString *s) {
+        require(sqlite3_bind_text(stmt, i, s.UTF8String, -1, SQLITE_TRANSIENT) == SQLITE_OK,
+                "Cannot bind catalog value");
+    }
+    bool next() {
+        auto rc = sqlite3_step(stmt);
+        require(rc == SQLITE_ROW || rc == SQLITE_DONE, sqlite3_errmsg(sqlite3_db_handle(stmt)));
+        return rc == SQLITE_ROW;
+    }
+    NSString *text(int i) {
+        auto p = sqlite3_column_text(stmt, i);
+        return p ? [NSString stringWithUTF8String:(const char *)p] : @"";
+    }
+};
+struct Catalog {
+    sqlite3 *db = nullptr;
+    explicit Catalog(const Path &path) {
+        fs::create_directories(path.parent_path());
+        if (sqlite3_open_v2(path.c_str(), &db,
+                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                            nullptr) != SQLITE_OK) {
+            if (db)
+                sqlite3_close(db);
+            throw std::runtime_error("Cannot open library catalog");
+        }
+        try {
+            sqlite3_busy_timeout(db, 3000);
+            exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+            int schemaVersion=0;
+            { Statement version(db, "PRAGMA user_version"); version.next(); schemaVersion=sqlite3_column_int(version.stmt, 0); }
+            require(schemaVersion <= 2, "Catalog was created by a newer Sketch Tape");
+            if(schemaVersion < 2) {
+            exec("BEGIN IMMEDIATE;");
+            exec("CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, "
+                 "project TEXT NOT NULL, created TEXT NOT NULL, title TEXT NOT NULL, bytes INTEGER NOT NULL, "
+                 "seconds REAL NOT NULL, favorite INTEGER NOT NULL, json TEXT NOT NULL, missing INTEGER NOT "
+                 "NULL DEFAULT 0);"
+                 "CREATE INDEX IF NOT EXISTS recording_project ON recordings(project,created);"
+                 "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text);");
+            exec("CREATE TABLE IF NOT EXISTS images(id TEXT PRIMARY KEY, metadata_path TEXT NOT NULL, relative_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, title TEXT NOT NULL, caption TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, mime_type TEXT NOT NULL, thumbnail_path TEXT NOT NULL, source_type TEXT NOT NULL, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);"
+                 "CREATE TABLE IF NOT EXISTS image_links(id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE, target_type TEXT NOT NULL CHECK(target_type IN ('project','recording','marker','idea')), target_id TEXT NOT NULL, recording_id TEXT NOT NULL DEFAULT '', tape_frame INTEGER, timing_provenance TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(image_id,target_type,target_id,recording_id));"
+                 "CREATE INDEX IF NOT EXISTS images_target ON image_links(target_type,target_id,recording_id);"
+                 "CREATE TABLE IF NOT EXISTS image_tags(image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE, tag TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(image_id,tag));"
+                 "CREATE VIRTUAL TABLE IF NOT EXISTS image_search USING fts5(id UNINDEXED,text);"
+                 "PRAGMA user_version=2; COMMIT;");
+            }
+        } catch (...) {
+            sqlite3_close(db);
+            db = nullptr;
+            throw;
+        }
+    }
+    ~Catalog() {
+        if (db)
+            sqlite3_close(db);
+    }
+    void exec(const char *sql) {
+        char *error = nullptr;
+        auto rc = sqlite3_exec(db, sql, nullptr, nullptr, &error);
+        std::string message = error ? error : "Catalog error";
+        sqlite3_free(error);
+        if (rc != SQLITE_OK)
+            throw std::runtime_error(message);
+    }
+};
+NSDictionary *record(const Path &path) {
+    auto manifest = read(path / "recording.json");
+    auto meta = metadata(path);
+    NSString *identifier = string(manifest[@"recording"]);
+    require(identifier.length > 0, "Recording has no UUID");
+    if (meta.count)
+        require([meta[@"recordingId"] isEqual:identifier], "Metadata belongs to another recording");
+    auto result = [meta mutableCopy];
+    result[@"id"] = identifier;
+    result[@"revision"] = meta[@"revision"] ?: @0;
+    result[@"projectId"] = meta[@"projectId"] ?: string(manifest[@"projectId"]);
+    result[@"projectName"] = meta[@"projectName"] ?: string(manifest[@"sessionLabel"]);
+    result[@"track"] = string(manifest[@"label"]);
+    result[@"createdUTC"] = string(manifest[@"createdUTC"]);
+    result[@"instanceId"] = string(manifest[@"instance"]);
+    result[@"sessionId"] = string(manifest[@"session"]);
+    result[@"timezone"] = string(manifest[@"timezone"]);
+    result[@"sourceApplication"] = string(manifest[@"sourceApplication"]);
+    result[@"finalizedUTC"] = string(manifest[@"finalizedUTC"]);
+    auto map = readMusicalMap(path);
+    if (!map.empty()) {
+        const auto &first = map.front();
+        bool changed = false;
+        for (const auto &segment : map)
+            if (segment.bpm != first.bpm || segment.numerator != first.numerator ||
+                segment.denominator != first.denominator)
+                changed = true;
+        result[@"musicalContext"] = @{
+            @"initialTempo" : @(first.bpm),
+            @"numerator" : @(first.numerator),
+            @"denominator" : @(first.denominator),
+            @"changed" : @(changed),
+            @"source" : first.source == TimingSource::host ? @"host"
+            : first.source == TimingSource::retained       ? @"retained"
+                                                           : @"fallback"
+        };
+    }
+    result[@"title"] = meta[@"title"] ?: string(manifest[@"label"]);
+    result[@"notes"] = meta[@"notes"] ?: @"";
+    result[@"tags"] = meta[@"tags"] ?: @[];
+    result[@"favorite"] = meta[@"favorite"] ?: @NO;
+    result[@"status"] = meta[@"status"] ?: @"Unreviewed";
+    result[@"finalized"] = manifest[@"final"] ?: @NO;
+    result[@"format"] = fs::exists(path / "media-v1.json") ? @"WavPack float32 lossless" : @"CAF float32";
+    result[@"sampleRate"] = manifest[@"rate"] ?: @0;
+    result[@"channels"] = manifest[@"channels"] ?: @0;
+    result[@"frames"] = manifest[@"frames"] ?: @0;
+    result[@"missing"] = @NO;
+    try {
+        auto info = inspect(path);
+        result[@"frames"] = @(info.frames);
+        result[@"duration"] = @(info.frames / info.rate);
+    } catch (const std::exception &e) {
+        result[@"missing"] = @YES;
+        result[@"error"] = ns(e.what());
+        result[@"duration"] = @0;
+    }
+    uint64_t total = 0, master = 0, exports = 0, cache = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->is_symlink(ec))
+            continue;
+        auto size = it->file_size(ec);
+        if (ec)
+            break;
+        total += size;
+        if (it->path().filename() == "audio.caf" || it->path().extension() == ".wv")
+            master += size;
+        else if (it->path().lexically_relative(path).begin()->string() == "Exports")
+            exports += size;
+        else if (it->path().filename().string().starts_with("waveform."))
+            cache += size;
+    }
+    require(!ec, "Could not measure recording storage");
+    result[@"bytes"] = @(total);
+    result[@"masterBytes"] = @(master);
+    result[@"exportBytes"] = @(exports);
+    result[@"cacheBytes"] = @(cache);
+    return result;
+}
+void index(Catalog &catalog, const Path &path, NSDictionary *r) {
+    auto json = encode(r);
+    Statement q(catalog.db,
+                "INSERT INTO recordings(id,path,project,created,title,bytes,seconds,favorite,json,missing) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "path=excluded.path,project=excluded.project,created=excluded.created,title=excluded.title,"
+                "bytes=excluded.bytes,seconds=excluded.seconds,favorite=excluded.favorite,json=excluded.json,"
+                "missing=excluded.missing");
+    q.bind(1, r[@"id"]);
+    q.bind(2, ns(path.string()));
+    q.bind(3, r[@"projectId"]);
+    q.bind(4, r[@"createdUTC"]);
+    q.bind(5, r[@"title"]);
+    sqlite3_bind_int64(q.stmt, 6, [r[@"bytes"] longLongValue]);
+    sqlite3_bind_double(q.stmt, 7, [r[@"duration"] doubleValue]);
+    sqlite3_bind_int(q.stmt, 8, [r[@"favorite"] boolValue]);
+    q.bind(9, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+    sqlite3_bind_int(q.stmt, 10, [r[@"missing"] boolValue]);
+    q.next();
+    Statement remove(catalog.db, "DELETE FROM search WHERE id=?");
+    remove.bind(1, r[@"id"]);
+    remove.next();
+    Statement search(catalog.db, "INSERT INTO search(id,text) VALUES(?,?)");
+    search.bind(1, r[@"id"]);
+    NSMutableArray *terms = [NSMutableArray arrayWithArray:@[
+        string(r[@"title"]), string(r[@"notes"]), string(r[@"projectName"]), string(r[@"track"]),
+        [r[@"tags"] componentsJoinedByString:@" "]
+    ]];
+    for (const auto &marker : namedMarkers(path, 0, SIZE_MAX)) {
+        [terms addObject:ns(marker.name)];
+        [terms addObject:ns(marker.notes)];
+    }
+    for (const auto &idea : readIdeas(path)) {
+        [terms addObject:ns(idea.title)];
+        [terms addObject:ns(idea.tags)];
+    }
+    search.bind(2, [terms componentsJoinedByString:@" "]);
+    search.next();
+}
+Path resolve(Catalog &catalog, const Path &root, NSString *id) {
+    require(id.length > 0, "A recording ID is required");
+    Statement q(catalog.db, "SELECT path FROM recordings WHERE id=?");
+    q.bind(1, id);
+    require(q.next(), "Recording is not indexed; refresh the library");
+    Path path(utf(q.text(0)));
+    require(fs::canonical(path).parent_path() == fs::canonical(root) && !fs::is_symlink(path),
+            "Recording is outside the selected library");
+    require([read(path / "recording.json")[@"recording"] isEqual:id],
+            "Recording identity changed; refresh the library");
+    return path;
+}
+void transactionIndex(Catalog &c, const Path &path) {
+    auto r = record(path);
+    c.exec("BEGIN IMMEDIATE");
+    try {
+        index(c, path, r);
+        c.exec("COMMIT");
+    } catch (...) {
+        c.exec("ROLLBACK");
+        throw;
+    }
+}
+NSDictionary *portable(const Path &root, const char *filename) {
+    auto d = read(root / filename, true);
+    if (d.count)
+        require([d[@"version"] intValue] == 1, "Unsupported portable library version");
+    return d;
+}
+#include "ImageAttachments.inc"
+
+NSString *appleQuote(NSString *value) {
+    auto escaped = [value stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    return [NSString stringWithFormat:@"\"%@\"", escaped];
+}
+NSAppleEventDescriptor *musicScript(NSString *body) {
+    if (musicTestRunner)
+        return musicTestRunner(body);
+    NSString *source = [NSString stringWithFormat:@"with timeout of 120 seconds\ntell application id "
+                                                  @"\"com.apple.Music\"\n%@\nend tell\nend timeout",
+                                                  body];
+    NSDictionary *error = nil;
+    NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
+    auto result = [script executeAndReturnError:&error];
+    if (!result)
+        throw std::runtime_error("Music automation failed. Allow Sketch Tape Library in System Settings > "
+                                 "Privacy & Security > Automation, or export files for manual import. " +
+                                 utf(string(error[NSAppleScriptErrorMessage])));
+    return result;
+}
+NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
+    require([request[@"version"] intValue] == 1, "Unsupported bridge version");
+    NSString *op = string(request[@"operation"]);
+    NSDictionary *a = request[@"arguments"] ?: @{};
+    require([a isKindOfClass:NSDictionary.class], "Invalid operation arguments");
+    for (NSString *key in
+         @[ @"id", @"query", @"projectId", @"sort", @"title", @"name", @"artist", @"description" ])
+        require(!a[key] || ([a[key] isKindOfClass:NSString.class] && [a[key] length] <= 100000),
+                "Invalid text argument");
+    for (NSString *key in @[ @"revision", @"favorites", @"offset", @"limit", @"album" ])
+        require(!a[key] || [a[key] isKindOfClass:NSNumber.class], "Invalid numeric argument");
+    if (auto result=imageAttachments::handle(root,c,op,a)) return result;
+    if ([op isEqual:@"createJob"]) {
+        NSString *operation = string(a[@"jobOperation"]);
+        require([@[ @"archiveLossless", @"exportWave", @"exportAAC" ] containsObject:operation],
+                "Unsupported job operation");
+        NSArray *ids = a[@"ids"];
+        require([ids isKindOfClass:NSArray.class] && ids.count > 0 && ids.count <= 10000,
+                "Select between 1 and 10000 recordings");
+        NSMutableArray *items = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        for (id identifier in ids) {
+            require([identifier isKindOfClass:NSString.class] && ![seen containsObject:identifier],
+                    "Invalid or duplicate job recording");
+            resolve(c, root, identifier);
+            [seen addObject:identifier];
+            [items addObject:@{@"id" : identifier, @"status" : @"queued"}];
+        }
+        auto identifier = ns(uuid());
+        fs::create_directories(root / "Jobs");
+        durableWrite(
+            root / "Jobs" / (utf(identifier) + ".json"), @{
+                @"version" : @1,
+                @"id" : identifier,
+                @"operation" : operation,
+                @"status" : @"queued",
+                @"createdUTC" : now(),
+                @"items" : items,
+                @"progress" : @0
+            });
+        return @{@"jobId" : identifier};
+    }
+    if ([op isEqual:@"getJobs"]) {
+        NSMutableArray *jobs = [NSMutableArray array];
+        if (fs::exists(root / "Jobs"))
+            for (const auto &entry : fs::directory_iterator(root / "Jobs")) {
+                if (entry.path().extension() != ".json" || entry.is_symlink())
+                    continue;
+                try {
+                    NSMutableDictionary *job = [read(entry.path()) mutableCopy];
+                    if ([job[@"status"] isEqual:@"running"]) {
+                        try {
+                            Lock lease(entry.path().string() + ".lock");
+                            job[@"status"] = @"interrupted";
+                            job[@"error"] = @"The application stopped during this job. Inspect the "
+                                            @"recordings before retrying; verified masters remain playable.";
+                            durableWrite(entry.path(), job);
+                        } catch (...) {
+                        }
+                    }
+                    [jobs addObject:job];
+                } catch (const std::exception &e) {
+                    [jobs addObject:@{@"status" : @"failed", @"error" : ns(e.what())}];
+                }
+            }
+        return @{@"jobs" : jobs};
+    }
+    if ([op isEqual:@"executeJob"] || [op isEqual:@"cancelJob"]) {
+        NSString *identifier = string(a[@"id"]);
+        require([[NSUUID alloc] initWithUUIDString:identifier] != nil, "Invalid job ID");
+        auto path = root / "Jobs" / (utf(identifier) + ".json");
+        auto cancelPath = path.string() + ".cancel";
+        if ([op isEqual:@"cancelJob"]) {
+            require(fs::exists(path), "Unknown job");
+            durableWrite(cancelPath, @{@"cancel" : @YES});
+            return @{@"requested" : @YES};
+        }
+        Lock lease(path.string() + ".lock");
+        NSMutableDictionary *job = [read(path) mutableCopy];
+        require([job[@"status"] isEqual:@"queued"], "Only queued jobs can start");
+        job[@"status"] = @"running";
+        job[@"startedUTC"] = now();
+        durableWrite(path, job);
+        NSMutableArray *items = [job[@"items"] mutableCopy];
+        job[@"items"] = items;
+        size_t succeeded = 0, failed = 0;
+        for (NSUInteger i = 0; i < items.count; ++i) {
+            if (fs::exists(cancelPath))
+                break;
+            NSMutableDictionary *item = [items[i] mutableCopy];
+            items[i] = item;
+            item[@"status"] = @"running";
+            job[@"progress"] = @(double(i) / items.count);
+            durableWrite(path, job);
+            try {
+                auto tape = resolve(c, root, item[@"id"]);
+                if ([job[@"operation"] isEqual:@"archiveLossless"]) {
+                    auto last = std::chrono::steady_clock::now();
+                    archiveLossless(
+                        tape, true, [&] { return fs::exists(cancelPath); },
+                        [&](double progress) {
+                            auto time = std::chrono::steady_clock::now();
+                            if (time - last < std::chrono::seconds(1))
+                                return;
+                            last = time;
+                            job[@"progress"] = @((double(i) + progress) / items.count);
+                            durableWrite(path, job);
+                        });
+                    transactionIndex(c, tape);
+                } else {
+                    const bool aac = [job[@"operation"] isEqual:@"exportAAC"];
+                    auto destination = tape / "Exports" / ("Library-" + uuid() + (aac ? ".m4a" : ".wav"));
+                    if (aac)
+                        exportAAC(tape, destination);
+                    else {
+                        auto info = inspect(tape);
+                        exportWave(tape, {0, info.frames}, destination);
+                    }
+                    item[@"exportPath"] = ns(destination.string());
+                }
+                item[@"status"] = @"completed";
+                ++succeeded;
+            } catch (const std::exception &e) {
+                item[@"status"] = fs::exists(cancelPath) ? @"cancelled" : @"failed";
+                item[@"error"] = ns(e.what());
+                ++failed;
+            }
+            durableWrite(path, job);
+        }
+        job[@"status"] = fs::exists(cancelPath) ? @"cancelled"
+                         : failed               ? (succeeded ? @"partially completed" : @"failed")
+                                                : @"completed";
+        job[@"progress"] = @((double(succeeded) + failed) / items.count);
+        job[@"finishedUTC"] = now();
+        durableWrite(path, job);
+        return @{@"job" : job};
+    }
+    if ([op isEqual:@"refresh"] || [op isEqual:@"rebuild"]) {
+        require(fs::is_directory(root), "Library volume is unavailable; catalog retained");
+        NSMutableArray *errors = [NSMutableArray array];
+        std::map<std::string, int> occurrences;
+        for (const auto &entry : fs::directory_iterator(root)) {
+            if (entry.is_symlink() || !entry.is_directory() || !fs::exists(entry.path() / "recording.json"))
+                continue;
+            try {
+                ++occurrences[utf(string(read(entry.path() / "recording.json")[@"recording"]))];
+            } catch (...) {
+            }
+        }
+        size_t count = 0;
+        // Source inspection happens outside SQL transactions; each recording commits independently.
+        for (const auto &entry : fs::directory_iterator(root)) {
+            if (entry.is_symlink() || !entry.is_directory() || !fs::exists(entry.path() / "recording.json"))
+                continue;
+            try {
+                Lock directory(entry.path(), true);
+                Lock annotation(entry.path() / ".library.lock");
+                auto r = record(entry.path());
+                require(occurrences[utf(r[@"id"])] == 1,
+                        "Duplicate recording UUID; duplicate was not indexed");
+                c.exec("BEGIN IMMEDIATE");
+                try {
+                    index(c, entry.path(), r);
+                    c.exec("COMMIT");
+                } catch (...) {
+                    c.exec("ROLLBACK");
+                    throw;
+                }
+                ++count;
+            } catch (const std::exception &e) {
+                [errors
+                    addObject:@{@"folder" : ns(entry.path().filename().string()), @"error" : ns(e.what())}];
+            }
+        }
+        Statement existing(c.db, "SELECT id,path,json FROM recordings");
+        NSMutableArray *missing = [NSMutableArray array];
+        while (existing.next()) {
+            Path path(utf(existing.text(1)));
+            if (!fs::exists(path / "recording.json"))
+                [missing addObject:@{@"id" : existing.text(0), @"json" : existing.text(2)}];
+        }
+        for (NSDictionary *item in missing) {
+            NSMutableDictionary *r = [[NSJSONSerialization
+                JSONObjectWithData:[item[@"json"] dataUsingEncoding:NSUTF8StringEncoding]
+                           options:0
+                             error:nil] mutableCopy];
+            r[@"missing"] = @YES;
+            r[@"error"] = @"Recording folder is unavailable";
+            Statement update(c.db, "UPDATE recordings SET missing=1,json=? WHERE id=?");
+            update.bind(1, [[NSString alloc] initWithData:encode(r) encoding:NSUTF8StringEncoding]);
+            update.bind(2, item[@"id"]);
+            update.next();
+        }
+        [errors addObjectsFromArray:imageAttachments::rebuild(root,c)];
+        return @{@"count" : @(count), @"errors" : errors};
+    }
+    if ([op isEqual:@"listRecordings"]) {
+        NSString *sort = string(a[@"sort"]);
+        std::string order = [sort isEqual:@"title"]      ? "r.title COLLATE NOCASE"
+                            : [sort isEqual:@"bytes"]    ? "r.bytes DESC"
+                            : [sort isEqual:@"duration"] ? "r.seconds DESC"
+                                                         : "r.created DESC";
+        NSString *query = string(a[@"query"]), *project = string(a[@"projectId"]);
+        std::string sql =
+            "SELECT r.json FROM recordings r WHERE (?='' OR r.project=?) AND (?=0 OR r.favorite=1)";
+        if (query.length)
+            sql += " AND r.id IN (SELECT id FROM search WHERE search MATCH ?)";
+        sql += " ORDER BY " + order + ",r.id LIMIT ? OFFSET ?";
+        Statement q(c.db, sql.c_str());
+        q.bind(1, project);
+        q.bind(2, project);
+        sqlite3_bind_int(q.stmt, 3, [a[@"favorites"] boolValue]);
+        int n = 4;
+        if (query.length) {
+            NSMutableArray *terms = [NSMutableArray array];
+            for (NSString *term in
+                 [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+                if (term.length)
+                    [terms
+                        addObject:[NSString
+                                      stringWithFormat:@"\"%@\"",
+                                                       [term stringByReplacingOccurrencesOfString:@"\""
+                                                                                       withString:@"\"\""]]];
+            q.bind(n++, [terms componentsJoinedByString:@" AND "]);
+        }
+        sqlite3_bind_int(q.stmt, n++, std::clamp(a[@"limit"] ? [a[@"limit"] intValue] : 200, 1, 500));
+        sqlite3_bind_int(q.stmt, n, std::max(0, [a[@"offset"] intValue]));
+        NSMutableArray *rows = [NSMutableArray array];
+        while (q.next()) {
+            auto data = [q.text(0) dataUsingEncoding:NSUTF8StringEncoding];
+            [rows addObject:[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]];
+        }
+        return @{@"recordings" : rows};
+    }
+    if ([op isEqual:@"getWaveform"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        Lock directory(path, true);
+        auto info = inspect(path);
+        NSMutableArray *bins = [NSMutableArray array];
+        for (const auto &peak : peaks(path, {0, info.frames}, 512))
+            [bins addObject:@[
+                @(std::isfinite(peak.low) ? peak.low : 0), @(std::isfinite(peak.high) ? peak.high : 0)
+            ]];
+        return @{@"peaks" : bins, @"duration" : @(info.frames / info.rate)};
+    }
+    if ([op isEqual:@"getRecording"] || [op isEqual:@"updateRecordingMetadata"] ||
+        [op isEqual:@"getMarkers"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        Lock directory(path, true);
+        if ([op isEqual:@"getMarkers"]) {
+            NSMutableArray *markers = [NSMutableArray array], *ideas = [NSMutableArray array];
+            for (auto &m : namedMarkers(path, 0, SIZE_MAX))
+                [markers addObject:@{
+                    @"id" : ns(m.uuid),
+                    @"frame" : @(m.frame),
+                    @"name" : ns(m.name),
+                    @"notes" : ns(m.notes)
+                }];
+            for (auto &i : readIdeas(path))
+                [ideas addObject:@{
+                    @"id" : ns(i.id),
+                    @"title" : ns(i.title),
+                    @"first" : @(i.range.first),
+                    @"end" : @(i.range.end)
+                }];
+            return @{@"markers" : markers, @"ideas" : ideas};
+        }
+        if ([op isEqual:@"updateRecordingMetadata"]) {
+            Lock lock(path / ".library.lock");
+            auto old = metadata(path);
+            require(a[@"revision"] && [a[@"revision"] longLongValue] == [old[@"revision"] longLongValue],
+                    "Annotations changed in another window; reload before saving");
+            auto d = [old mutableCopy];
+            NSDictionary *patch = a[@"patch"];
+            require([patch isKindOfClass:NSDictionary.class], "Missing metadata patch");
+            NSSet *strings = [NSSet
+                setWithArray:@[ @"title", @"notes", @"status", @"projectId", @"projectName", @"artist" ]];
+            for (NSString *key in patch) {
+                id value = patch[key];
+                if ([strings containsObject:key]) {
+                    require([value isKindOfClass:NSString.class] && [value length] <= 100000,
+                            "Invalid annotation text");
+                } else if ([key isEqual:@"tags"]) {
+                    require([value isKindOfClass:NSArray.class] && [value count] <= 100, "Invalid tags");
+                    for (id tag in value)
+                        require([tag isKindOfClass:NSString.class] && [tag length] <= 256, "Invalid tag");
+                } else if ([key isEqual:@"favorite"])
+                    require([value isKindOfClass:NSNumber.class], "Invalid favorite");
+                else
+                    throw std::runtime_error("Unsupported annotation field");
+                d[key] = value;
+            }
+            if (d[@"status"])
+                require([@[ @"Unreviewed", @"Keep", @"Used", @"Archived" ] containsObject:d[@"status"]],
+                        "Invalid recording status");
+            d[@"version"] = @1;
+            d[@"recordingId"] = a[@"id"];
+            d[@"revision"] = @([old[@"revision"] longLongValue] + 1);
+            d[@"updatedUTC"] = now();
+            durableWrite(path / "library-v1.json", d);
+            transactionIndex(c, path);
+        }
+        return @{@"recording" : record(path)};
+    }
+    if ([op isEqual:@"listProjects"] || [op isEqual:@"saveProject"]) {
+        Lock lock(root / ".projects.lock");
+        auto d = [portable(root, "projects-v1.json") mutableCopy];
+        NSMutableArray *projects = [d[@"projects"] mutableCopy] ?: [NSMutableArray array];
+        if ([op isEqual:@"saveProject"]) {
+            NSString *identifier = string(a[@"id"]);
+            if (!identifier.length)
+                identifier = ns(uuid());
+            require(string(a[@"name"]).length > 0, "Project name is required");
+            NSUInteger i = [projects indexOfObjectPassingTest:^BOOL(NSDictionary *p, NSUInteger, BOOL *) {
+              return [p[@"id"] isEqual:identifier];
+            }];
+            auto p = i == NSNotFound ? [NSMutableDictionary dictionary] : [projects[i] mutableCopy];
+            if(i!=NSNotFound) require(a[@"revision"] && [a[@"revision"] longLongValue]==[p[@"revision"] longLongValue],"Project notes changed; reload before saving");
+            p[@"revision"]=@([p[@"revision"] longLongValue]+1);
+            if(a[@"description"]) { require([a[@"description"] isKindOfClass:NSString.class] && [a[@"description"] length]<=100000,"Invalid project description"); p[@"description"]=a[@"description"]; }
+            p[@"id"] = identifier;
+            p[@"name"] = a[@"name"];
+            p[@"createdUTC"] = p[@"createdUTC"] ?: now();
+            p[@"updatedUTC"] = now();
+            if (i == NSNotFound)
+                [projects addObject:p];
+            else
+                projects[i] = p;
+            d[@"version"] = @1;
+            d[@"projects"] = projects;
+            durableWrite(root / "projects-v1.json", d);
+            return @{@"project" : p};
+        }
+        // Embedded project identity lets a moved tape recover its association without the registry.
+        Statement q(c.db, "SELECT DISTINCT project,json FROM recordings WHERE project<>'' ORDER BY created");
+        while (q.next()) {
+            NSString *identifier = q.text(0);
+            bool found = false;
+            for (NSDictionary *p in projects)
+                if ([p[@"id"] isEqual:identifier])
+                    found = true;
+            if (!found) {
+                auto r =
+                    [NSJSONSerialization JSONObjectWithData:[q.text(1) dataUsingEncoding:NSUTF8StringEncoding]
+                                                    options:0
+                                                      error:nil];
+                [projects
+                    addObject:@{@"id" : identifier, @"name" : r[@"projectName"] ?: @"Untitled Project"}];
+            }
+        }
+        return @{@"projects" : projects};
+    }
+    if ([op isEqual:@"listCollections"] || [op isEqual:@"saveCollection"] ||
+        [op isEqual:@"deleteCollection"]) {
+        Lock lock(root / ".collections.lock");
+        auto d = [portable(root, "collections-v1.json") mutableCopy];
+        NSMutableArray *items = [d[@"collections"] mutableCopy] ?: [NSMutableArray array];
+        if (![op isEqual:@"listCollections"]) {
+            require(a[@"revision"] && [a[@"revision"] longLongValue] == [d[@"revision"] longLongValue],
+                    "Collections changed; refresh before saving");
+            NSString *identifier = string(a[@"id"]);
+            if (!identifier.length)
+                identifier = ns(uuid());
+            NSUInteger index = [items indexOfObjectPassingTest:^BOOL(NSDictionary *p, NSUInteger, BOOL *) {
+              return [p[@"id"] isEqual:identifier];
+            }];
+            if ([op isEqual:@"deleteCollection"]) {
+                require(index != NSNotFound, "Collection does not exist");
+                [items removeObjectAtIndex:index];
+            } else {
+                require(string(a[@"title"]).length > 0, "Collection title is required");
+                NSArray *members = a[@"items"];
+                require([members isKindOfClass:NSArray.class] && members.count <= 10000,
+                        "Invalid collection members");
+                NSMutableSet *seen = [NSMutableSet set];
+                for (id member in members) {
+                    require([member isKindOfClass:NSString.class] && [member length] > 0 &&
+                                ![seen containsObject:member],
+                            "Duplicate or invalid collection member");
+                    [seen addObject:member];
+                }
+                NSDictionary *item = @{
+                    @"id" : identifier,
+                    @"title" : a[@"title"],
+                    @"artist" : string(a[@"artist"]),
+                    @"description" : string(a[@"description"]),
+                    @"items" : members,
+                    @"updatedUTC" : now()
+                };
+                if (index == NSNotFound)
+                    [items addObject:item];
+                else
+                    items[index] = item;
+            }
+            d[@"version"] = @1;
+            d[@"revision"] = @([d[@"revision"] longLongValue] + 1);
+            d[@"collections"] = items;
+            durableWrite(root / "collections-v1.json", d);
+        }
+        return @{@"collections" : items, @"revision" : d[@"revision"] ?: @0};
+    }
+    if ([op isEqual:@"listMusicPlaylists"]) {
+        auto result = musicScript(@"set output to {}\nrepeat with p in user playlists\nset end of output to "
+                                  @"{persistent ID of p, name of p}\nend repeat\nreturn output");
+        NSMutableArray *playlists = [NSMutableArray array];
+        for (NSInteger i = 1; i <= result.numberOfItems; ++i) {
+            auto p = [result descriptorAtIndex:i];
+            [playlists addObject:@{
+                @"id" : [p descriptorAtIndex:1].stringValue ?: @"",
+                @"name" : [p descriptorAtIndex:2].stringValue ?: @""
+            }];
+        }
+        return @{@"playlists" : playlists};
+    }
+    if ([op isEqual:@"exportCollectionToMusic"]) {
+        NSString *identifier = string(a[@"id"]);
+        require([[NSUUID alloc] initWithUUIDString:identifier] != nil, "Invalid collection ID");
+        NSDictionary *collection = nil;
+        for (NSDictionary *candidate in portable(root, "collections-v1.json")[@"collections"])
+            if ([candidate[@"id"] isEqual:identifier])
+                collection = candidate;
+        require(collection != nil && [collection[@"items"] count] > 0, "Select a non-empty collection");
+        fs::create_directories(root / "MusicExports");
+        auto path = root / "MusicExports" / (utf(identifier) + ".json");
+        Lock lease(path.string() + ".lock");
+        NSMutableDictionary *history = [read(path, true) mutableCopy];
+        require(![history[@"status"] isEqual:@"creating playlist"],
+                "A playlist creation was interrupted. Inspect Music before retrying this export.");
+        NSMutableDictionary *tracks = [history[@"tracks"] mutableCopy] ?: [NSMutableDictionary dictionary];
+        history[@"tracks"] = tracks;
+        NSString *playlist = string(history[@"playlistId"]);
+        if (!playlist.length) {
+            playlist = string(a[@"playlistId"]);
+            if (!playlist.length) {
+                history[@"status"] = @"creating playlist";
+                history[@"version"] = @1;
+                history[@"collectionId"] = identifier;
+                durableWrite(path, history);
+                try {
+                    playlist =
+                        musicScript(
+                            [NSString stringWithFormat:@"set p to make new user playlist with properties "
+                                                       @"{name:%@}\nreturn persistent ID of p",
+                                                       appleQuote(collection[@"title"])])
+                            .stringValue;
+                } catch (...) {
+                    history[@"status"] = @"playlist creation failed";
+                    durableWrite(path, history);
+                    throw;
+                }
+                history[@"createdPlaylist"] = @YES;
+            }
+            require(playlist.length > 0, "Music did not return a playlist identifier");
+            history[@"playlistId"] = playlist;
+            history[@"status"] = @"preparing";
+            durableWrite(path, history);
+        }
+        NSString *target = [NSString
+            stringWithFormat:@"first user playlist whose persistent ID is %@", appleQuote(playlist)];
+        NSMutableArray *errors = [NSMutableArray array], *expected = [NSMutableArray array];
+        NSUInteger ordinal = 0;
+        for (NSString *recordingId in collection[@"items"]) {
+            ++ordinal;
+            NSMutableDictionary *item = [tracks[recordingId] mutableCopy] ?: [NSMutableDictionary dictionary];
+            tracks[recordingId] = item;
+            try {
+                require(![item[@"status"] isEqual:@"importing"],
+                        "An import was interrupted before its Music ID was saved. Inspect Music to avoid a "
+                        "duplicate.");
+                auto tape = resolve(c, root, recordingId);
+                auto r = record(tape);
+                NSString *trackId = string(item[@"trackId"]);
+                if (!trackId.length) {
+                    auto exportPath = tape / "Exports" / ("Music-" + uuid() + ".m4a");
+                    exportAAC(tape, exportPath, 256000);
+                    item[@"exportPath"] = ns(exportPath.string());
+                    item[@"sourceAsset"] = ns(currentMedia(tape).filename().string());
+                    item[@"status"] = @"importing";
+                    durableWrite(path, history);
+                    auto script = [NSString
+                        stringWithFormat:
+                            @"set p to %@\nset added to add {POSIX file %@} to p\nif class of added is list "
+                            @"then set added to item 1 of added\nreturn persistent ID of added",
+                            target, appleQuote(item[@"exportPath"])];
+                    trackId = musicScript(script).stringValue;
+                    require(trackId.length > 0, "Music did not return a track identifier");
+                    item[@"trackId"] = trackId;
+                    item[@"status"] = @"imported";
+                    durableWrite(path, history);
+                }
+                NSString *album = [a[@"album"] boolValue] ? string(collection[@"title"]) : @"Sketch Tape";
+                NSString *script =
+                    [NSString stringWithFormat:
+                                  @"set p to %@\nset t to first track of p whose persistent ID is %@\nset "
+                                  @"name of t to %@\nset artist of t to %@\nset album artist of t to %@\nset "
+                                  @"album of t to %@\nset track number of t to %lu\nset track count of t to "
+                                  @"%lu\nset disc number of t to 1\nreturn persistent ID of t",
+                                  target, appleQuote(trackId), appleQuote(r[@"title"]),
+                                  appleQuote(string(collection[@"artist"])),
+                                  appleQuote(string(collection[@"artist"])), appleQuote(album),
+                                  (unsigned long)ordinal, (unsigned long)[collection[@"items"] count]];
+                require([musicScript(script).stringValue isEqual:trackId], "Music track verification failed");
+                item[@"status"] = @"completed";
+                [expected addObject:trackId];
+            } catch (const std::exception &e) {
+                item[@"error"] = ns(e.what());
+                [errors addObject:@{@"id" : recordingId, @"error" : ns(e.what())}];
+            }
+            durableWrite(path, history);
+        }
+        bool orderVerified = false;
+        if (!errors.count) {
+            auto actual = musicScript(
+                [NSString stringWithFormat:@"set p to %@\nreturn persistent ID of every track of p", target]);
+            NSMutableArray *ids = [NSMutableArray array];
+            for (NSInteger i = 1; i <= actual.numberOfItems; ++i)
+                [ids addObject:[actual descriptorAtIndex:i].stringValue ?: @""];
+            if ([history[@"createdPlaylist"] boolValue])
+                orderVerified = [ids isEqual:expected];
+            else {
+                NSUInteger position = 0;
+                for (NSString *id in ids)
+                    if (position < expected.count && [id isEqual:expected[position]])
+                        ++position;
+                orderVerified = position == expected.count;
+            }
+            if (!orderVerified)
+                [errors addObject:@{
+                    @"error" : @"Tracks imported, but playlist ordering did not match the collection. Check "
+                               @"the playlist in Music."
+                }];
+        }
+        history[@"status"] = errors.count ? @"partially completed" : @"completed";
+        history[@"orderVerified"] = @(orderVerified);
+        history[@"updatedUTC"] = now();
+        durableWrite(path, history);
+        return @{
+            @"playlistId" : playlist,
+            @"errors" : errors,
+            @"orderVerified" : @(orderVerified),
+            @"message" : @"Local Music export only. Cloud and iPhone availability are not verified. Export "
+                         @"files are retained because Music may reference them."
+        };
+    }
+    if ([op isEqual:@"exportAAC"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        auto destination = path / "Exports" / ("Listening-" + uuid() + ".m4a");
+        require(!a[@"bitrate"] || [a[@"bitrate"] isKindOfClass:NSNumber.class], "Invalid AAC bitrate");
+        exportAAC(path, destination, a[@"bitrate"] ? [a[@"bitrate"] intValue] : 256000);
+        return @{@"path" : ns(destination.string())};
+    }
+    if ([op isEqual:@"archiveLossless"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        require([a[@"removeOriginal"] isKindOfClass:NSNumber.class],
+                "Specify whether to remove the original after verification");
+        archiveLossless(path, [a[@"removeOriginal"] boolValue]);
+        transactionIndex(c, path);
+        return @{@"recording" : record(path)};
+    }
+    if ([op isEqual:@"getPlaybackAsset"] || [op isEqual:@"getRevealAsset"] || [op isEqual:@"exportWave"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        Lock directory(path, true);
+        if ([op isEqual:@"getRevealAsset"])
+            return @{@"path" : ns(path.string())};
+        auto info = inspect(path);
+        if ([op isEqual:@"exportWave"]) {
+            fs::create_directories(path / "Exports");
+            auto destination = path / "Exports" / ("Library-" + uuid() + ".wav");
+            require(fs::space(path).available > uint64_t(info.frames) * info.channels * 4 + (512ull << 20),
+                    "Insufficient space for WAV export and recording reserve");
+            exportWave(path, {0, info.frames}, destination);
+            return @{@"path" : ns(destination.string())};
+        }
+        require([read(path / "recording.json")[@"final"] boolValue],
+                "Finalize the recording before standalone playback");
+        auto asset = currentMedia(path);
+        if (asset.extension() == ".wv") {
+            fs::create_directories(path / "Exports");
+            asset = path / "Exports" / ("Preview-" + asset.stem().string() + ".wav");
+            if (!fs::exists(asset))
+                exportWave(path, {0, info.frames}, asset);
+        }
+        return @{@"path" : ns(asset.string()), @"folder" : ns(path.string())};
+    }
+    if ([op isEqual:@"getStorageStatistics"]) {
+        Statement q(c.db, "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(seconds),0) FROM recordings "
+                          "WHERE (?='' OR project=?)");
+        q.bind(1, string(a[@"projectId"]));
+        q.bind(2, string(a[@"projectId"]));
+        q.next();
+        auto space = fs::space(root);
+        return @{
+            @"recordings" : @(sqlite3_column_int64(q.stmt, 0)),
+            @"bytes" : @(sqlite3_column_int64(q.stmt, 1)),
+            @"duration" : @(sqlite3_column_double(q.stmt, 2)),
+            @"availableBytes" : @(space.available),
+            @"totalsAreIndexed" : @YES
+        };
+    }
+    throw std::runtime_error("Unsupported library operation");
+}
+} // namespace
+RecordingAnnotations recordingAnnotations(const Path &path) {
+    @autoreleasepool {
+        auto d = metadata(path);
+        auto manifest = read(path / "recording.json");
+        require(!d.count || [d[@"recordingId"] isEqual:manifest[@"recording"]],
+                "Metadata belongs to another recording");
+        return {utf(string(d[@"title"])), utf(string(d[@"projectName"])),
+                utf([d[@"tags"] componentsJoinedByString:@", "]), utf(string(d[@"status"])),
+                [d[@"favorite"] boolValue]};
+    }
+}
+LibraryStorage measureLibraryStorage(const Path &root, const std::string &projectId, const Path &current) {
+    LibraryStorage stats;
+    stats.availableBytes = fs::space(root).available;
+    std::set<std::pair<uint64_t, uint64_t>> counted;
+    for (const auto &entry : fs::directory_iterator(root)) {
+        if (entry.is_symlink() || !entry.is_directory())
+            continue;
+        bool project = false;
+        if (fs::exists(entry.path() / "recording.json"))
+            try {
+                project = recordingProject(entry.path()) == projectId;
+            } catch (...) {
+            }
+        for (const auto &file : fs::recursive_directory_iterator(entry.path())) {
+            if (file.is_symlink() || !file.is_regular_file())
+                continue;
+            struct stat st{};
+            if (lstat(file.path().c_str(), &st) != 0)
+                throw std::runtime_error("Storage measurement failed");
+            if (!counted.insert({uint64_t(st.st_dev), uint64_t(st.st_ino)}).second)
+                continue;
+            const auto size = uint64_t(st.st_size);
+            stats.libraryBytes += size;
+            if (project)
+                stats.projectBytes += size;
+            if (entry.path() == current)
+                stats.currentBytes += size;
+        }
+    }
+    return stats;
+}
+std::string recordingProject(const Path &path) {
+    @autoreleasepool {
+        auto m = metadata(path);
+        auto manifest = read(path / "recording.json");
+        require(!m.count || [m[@"recordingId"] isEqual:manifest[@"recording"]],
+                "Metadata belongs to another recording");
+        return utf(m[@"projectId"] ?: string(manifest[@"projectId"]));
+    }
+}
+std::string libraryRequest(const Path &root, const Path &catalog, const std::string &request) {
+    @autoreleasepool {
+        auto data = [ns(request) dataUsingEncoding:NSUTF8StringEncoding];
+        auto object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        require([object isKindOfClass:NSDictionary.class], "Invalid bridge request");
+        fs::create_directories(catalog.parent_path());
+        bool rebuilding = [object[@"operation"] isEqual:@"rebuild"];
+        Lock catalogLease(catalog.string() + ".lock", false, !rebuilding);
+        if (rebuilding && fs::exists(catalog)) {
+            sqlite3 *probe = nullptr;
+            bool healthy = false;
+            if (sqlite3_open_v2(catalog.c_str(), &probe, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+                sqlite3_stmt *statement = nullptr;
+                if (sqlite3_prepare_v2(probe, "PRAGMA quick_check", -1, &statement, nullptr) == SQLITE_OK &&
+                    sqlite3_step(statement) == SQLITE_ROW)
+                    healthy = std::strcmp((const char *)sqlite3_column_text(statement, 0), "ok") == 0;
+                sqlite3_finalize(statement);
+            }
+            if (probe)
+                sqlite3_close(probe);
+            if (!healthy) {
+                auto backup = catalog.string() + ".corrupt-" + uuid();
+                fs::rename(catalog, backup);
+                for (const auto *suffix : {"-wal", "-shm"})
+                    if (fs::exists(catalog.string() + suffix))
+                        fs::rename(catalog.string() + suffix, backup + suffix);
+            }
+        }
+        Catalog c(catalog);
+        auto result = perform(root, c, object);
+        auto bytes = encode(result);
+        return std::string((const char *)bytes.bytes, bytes.length);
+    }
+}
+} // namespace sketch
+char *sketch_library_request(const char *root, const char *catalog, const char *request) {
+    @try {
+        try {
+            return strdup(sketch::libraryRequest(root, catalog, request).c_str());
+        } catch (const std::exception &e) {
+            @autoreleasepool {
+                auto message = [NSString stringWithUTF8String:e.what()] ?: @"Library operation failed";
+                auto data = [NSJSONSerialization dataWithJSONObject:@{@"error" : message}
+                                                            options:0
+                                                              error:nil];
+                return strndup((const char *)data.bytes, data.length);
+            }
+        }
+    } @catch (NSException *exception) {
+        @autoreleasepool {
+            auto data = [NSJSONSerialization
+                dataWithJSONObject:@{@"error" : @"Malformed library metadata or native operation failure"}
+                           options:0
+                             error:nil];
+            return strndup((const char *)data.bytes, data.length);
+        }
+    }
+}
+void sketch_library_free(char *s) {
+    free(s);
+}

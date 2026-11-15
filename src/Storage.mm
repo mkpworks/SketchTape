@@ -1,4 +1,5 @@
 #include "Storage.h"
+#include "Media.h"
 #include "MusicalMap.h"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -336,9 +337,15 @@ void Storage::checkpoint(bool finished, const std::string &reason) {
             @"recording" : str(id),
             @"instance" : str(spec.instanceId),
             @"session" : str(spec.sessionId),
+            @"projectId" : str(spec.projectId),
+            @"sampleFormat" : @"float32",
+            @"sourceApplication" : @"Audio Unit host",
             @"label" : str(spec.label),
             @"sessionLabel" : str(spec.sessionLabel),
             @"createdUTC" : str(created),
+            @"updatedUTC" : [NSISO8601DateFormatter stringFromDate:NSDate.date timeZone:[NSTimeZone timeZoneForSecondsFromGMT:0] formatOptions:NSISO8601DateFormatWithInternetDateTime],
+            @"finalizedUTC" : finished ? [NSISO8601DateFormatter stringFromDate:NSDate.date timeZone:[NSTimeZone timeZoneForSecondsFromGMT:0] formatOptions:NSISO8601DateFormatWithInternetDateTime] : @"",
+            @"originalMediaPath" : @"audio.caf",
             @"timezone" : str(zone),
             @"utcOffsetSeconds" : @(utcOffsetSeconds),
             @"rate" : @(spec.rate),
@@ -370,19 +377,14 @@ Info inspect(const Path &p) {
         if (n >= 1 && n <= 128) i.fallbackNumerator = n;
         if (den >= 1 && den <= 128) i.fallbackDenominator = den;
         check(i.channels >= 1 && i.channels <= 2 && i.rate > 0 && i.frames >= 0, "Invalid recording format");
-        auto bytes = fs::file_size(p / "audio.caf");
-        check(bytes >= 68, "Truncated CAF header");
-        i.frames = std::min<Frame>(i.frames, (bytes - 68) / (4 * i.channels));
+        MediaReader reader(p, i);
+        i.frames = reader.frames();
         return i;
     }
 }
 int readSamples(const Path &p, const Info &i, Frame first, int n, float *out) {
-    check(first >= 0 && first <= i.frames, "Invalid audio offset");
-    n = (int)std::min<Frame>(n, i.frames - first);
-    auto f = file(p / "audio.caf", "rb");
-    check(fseeko(f.get(), 68 + first * 4 * i.channels, SEEK_SET) == 0, "Audio seek failed");
-    check(fread(out, 4 * i.channels, n, f.get()) == size_t(n), "Audio read failed");
-    return n;
+    MediaReader reader(p, i);
+    return reader.read(first, n, out);
 }
 Passage passage(const Path &p, Frame pin, bool active) {
     @autoreleasepool {
@@ -521,10 +523,11 @@ std::vector<Peak> peaks(const Path &p, Range r, int pixels) {
     if (stride < 128) {
         // At fine zoom the 256-frame overview bins would leave gaps between samples.
         auto info = inspect(p);
+        MediaReader reader(p, info);
         std::vector<Peak> result(pixels);
         std::array<float, 4096> buffer;
         for (Frame pos = r.first; pos < r.end;) {
-            int n = readSamples(p, info, pos, int(std::min<Frame>(2048, r.end - pos)), buffer.data());
+            int n = reader.read(pos, int(std::min<Frame>(2048, r.end - pos)), buffer.data());
             if (n == 0)
                 break;
             for (int i = 0; i < n; ++i) {
@@ -638,14 +641,13 @@ Frame exportWave(const Path &p, Range r, const Path &dest, double timecodeOrigin
         }
         put(f.get(), "data", 4);
         val(f.get(), large ? UINT32_MAX : uint32_t(bytes));
-        auto in = file(p / "audio.caf", "rb");
-        check(fseeko(in.get(), 68 + r.first * 4 * info.channels, SEEK_SET) == 0, "Export seek failed");
-        std::array<char, 65536> buffer;
-        for (uint64_t left = bytes; left;) {
-            auto n = std::min<uint64_t>(buffer.size(), left);
-            check(fread(buffer.data(), 1, n, in.get()) == n, "Export read failed");
-            put(f.get(), buffer.data(), n);
-            left -= n;
+        MediaReader reader(p, info);
+        std::array<float, 16384> buffer;
+        for (Frame pos = r.first; pos < r.end;) {
+            auto n = reader.read(pos, int(std::min<Frame>(8192, r.end - pos)), buffer.data());
+            check(n > 0, "Export read failed");
+            put(f.get(), buffer.data(), size_t(n) * 4 * info.channels);
+            pos += n;
         }
         flush(f.get());
         f.reset();

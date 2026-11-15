@@ -24,39 +24,6 @@ std::string bootIdentifier() {
     return "epoch:" + std::to_string(epoch);
 }
 
-MusicalTarget shiftMeasures(const std::vector<MusicalSegment> &map, double rate, Frame origin, double measures) {
-    if (!(rate > 0 && std::isfinite(rate)) || origin < 0 || !std::isfinite(measures))
-        throw std::invalid_argument("Invalid musical position");
-    if (measures == 0)
-        return {origin, 0, false, TimingSource::host};
-    const MusicalSegment fallback;
-    const bool forward = measures > 0;
-    double remaining = std::abs(measures);
-    Frame cursor = origin;
-    auto source = TimingSource::host;
-    for (;;) {
-        auto next = std::upper_bound(map.begin(), map.end(), cursor,
-                                     [](Frame frame, const auto &segment) { return frame < segment.first; });
-        if (!forward && next != map.begin() && std::prev(next)->first == cursor)
-            --next;
-        const auto &current = next == map.begin() ? fallback : *std::prev(next);
-        source = std::min(source, current.source);
-        const auto boundary = forward ? (next == map.end() ? INT64_MAX : next->first) : current.first;
-        const auto available = forward ? boundary - cursor : cursor - boundary;
-        const double step = current.measuresPerFrame(rate);
-        const double distance = remaining / step;
-        if (distance <= double(available) && distance < double(INT64_MAX)) {
-            const auto frames = std::min(available, Frame(std::llround(distance)));
-            const double actual = std::copysign(std::abs(measures) - remaining + frames * step, measures);
-            return {forward ? cursor + frames : cursor - frames, actual, false, source};
-        }
-        remaining = std::max(0., remaining - available * step);
-        cursor = boundary;
-        if (cursor == 0 || cursor == INT64_MAX)
-            return {cursor, std::copysign(std::abs(measures) - remaining, measures), true, source};
-    }
-}
-
 std::vector<MusicalSegment> readMusicalMap(const Path &path) {
     std::vector<MusicalSegment> result;
     MusicalSegment last;

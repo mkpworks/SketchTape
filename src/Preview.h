@@ -1,5 +1,6 @@
 #pragma once
 #include "Recorder.h"
+#include "Media.h"
 #include <algorithm>
 #include <chrono>
 namespace sketch {
@@ -54,6 +55,7 @@ class Preview {
         readFailed = false;
         reader = std::thread([this, path, info, r, start, token] {
             try {
+                MediaReader media(path, info);
                 Frame pos = start;
                 while (token == generation && playing) {
                     auto w = head.load();
@@ -69,9 +71,9 @@ class Preview {
                     // Read at most one cycle, using a second read if it straddles the end.
                     int cycleFrames = int(std::min<Frame>(1024, r.end - r.first));
                     int first = int(std::min<Frame>(cycleFrames, r.end - pos));
-                    readSamples(path, info, pos, first, b.audio.data());
+                    media.read(pos, first, b.audio.data());
                     if (first < cycleFrames)
-                        readSamples(path, info, r.first, cycleFrames - first,
+                        media.read(r.first, cycleFrames - first,
                                     b.audio.data() + first * b.channels);
                     for (int filled = cycleFrames; filled < 1024;) {
                         int n = std::min(filled, 1024 - filled);

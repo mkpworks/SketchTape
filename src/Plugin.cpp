@@ -43,13 +43,13 @@ Tape::Tape()
     midiDispatch->owner = this;
     settings.instanceId = uuid();
     settings.sessionId = uuid();
+    settings.projectId = uuid();
     settings.root = File::getSpecialLocation(File::userMusicDirectory)
                         .getChildFile("Sketch Tape")
                         .getFullPathName()
                         .toStdString();
 }
 Tape::~Tape() {
-    stopTimer();
     {
         std::lock_guard lock(midiDispatch->lifetime);
         midiDispatch->owner = nullptr;
@@ -72,7 +72,7 @@ void Tape::prepareToPlay(double rate, int) {
     int channels = getTotalNumInputChannels();
     if (settings.rate != rate || settings.channels != channels) {
         preview.stop();
-        stopRecorder();
+        recorder.stop();
     }
     recorder.interrupt();
     settings.rate = rate;
@@ -82,7 +82,7 @@ void Tape::releaseResources() {
     std::lock_guard lock(controls);
     hostTransportStopped = false;
     preview.stop();
-    stopRecorder();
+    recorder.stop();
 }
 void Tape::updateTrackProperties(const TrackProperties &props) {
     std::lock_guard lock(controls);
@@ -101,8 +101,6 @@ void Tape::toggleRecording() {
         } else {
             preview.stop();
             preview.position = std::max<sketch::Frame>(0, recorder.elapsed() - 1);
-            if (trackingPending) pendingStops.push_back(recorder.elapsed());
-            settlePending(true);
         }
     } else {
         toggleCapture();
@@ -110,7 +108,7 @@ void Tape::toggleRecording() {
 }
 void Tape::newRecording() {
     std::lock_guard lock(controls);
-    stopRecorder();
+    recorder.stop();
     toggleCapture();
 }
 void Tape::trashRecording(const sketch::Path &path) {
@@ -119,7 +117,7 @@ void Tape::trashRecording(const sketch::Path &path) {
     if (recorder.busy() && std::filesystem::equivalent(path, recorder.folder(), ec)) {
         if (recordingEngaged())
             throw std::runtime_error("Stop this recording before deleting it.");
-        stopRecorder();
+        recorder.stop();
     }
     const bool deletingSelected = path == selected || std::filesystem::equivalent(path, selected, ec);
     sketch::trashRecording(path);
@@ -129,13 +127,12 @@ void Tape::trashRecording(const sketch::Path &path) {
         selected.clear();
         range = {};
         pin = -1;
-        markerError.clear();
     }
 }
 void Tape::toggleCapture() {
     std::lock_guard lock(controls);
     if (recorder.busy()) {
-        stopRecorder();
+        recorder.stop();
         return;
     }
     auto s = settings;
@@ -149,75 +146,23 @@ void Tape::toggleCapture() {
         pin = -1;
     }
 }
-void Tape::settlePending(bool ended) {
-    if (!trackingPending) return;
-    try {
-        const auto path = recorder.folder();
-        const auto committed = recorder.committed();
-        while (!pendingStops.empty() && (committed >= pendingStops.front() || !recorder.busy())) {
-            const auto boundary = pendingStops.front();
-            updatePendingMarks(path, std::min(boundary, committed), settings.rate, true, boundary);
-            pendingStops.erase(pendingStops.begin());
-        }
-        // Wait for the audio writer before settling either side of a recorded pause.
-        if (!pendingStops.empty()) return;
-        updatePendingMarks(path, committed, settings.rate, ended);
-        const auto pending = pendingMarkers(path);
-        trackingPending = std::any_of(pending.begin(), pending.end(), [](const auto &m) {
-            return m.status == int(MarkState::pending);
-        });
-        if (!trackingPending) stopTimer();
-        markerError.clear();
-    } catch (const std::exception &e) {
-        markerError = e.what();
-        if (ended) { trackingPending = false; pendingStops.clear(); stopTimer(); }
-    }
-}
-void Tape::stopRecorder() {
-    recorder.stop();
-    settlePending(true);
-}
-void Tape::timerCallback() {
-    std::unique_lock lock(controls, std::try_to_lock);
-    if (lock) settlePending(!recordingEngaged());
-}
-std::optional<MarkResult> Tape::addShiftedMarker(int measures) {
+std::optional<Frame> Tape::addMarker() {
     std::lock_guard lock(controls);
     if (selected.empty()) return {};
     const bool ownTape = selected == recorder.folder();
-    const bool live = ownTape && recordingEngaged();
-    const auto info = ownTape && recorder.busy() ? Info{recorder.elapsed(), settings.rate} : inspect(selected);
+    const auto available = ownTape && recorder.busy() ? recorder.elapsed() : inspect(selected).frames;
     const auto cue = preview.position.load();
-    const auto frame = live || cue < 0 ? info.frames - 1 : cue;
-    auto result = createMarker(selected, frame, measures, info.frames, info.rate, live);
+    const auto position = (ownTape && recordingEngaged()) || cue < 0 ? available - 1 : cue;
+    auto result = createMarker(selected, position, available);
     if (result) {
         pin = -1;
         ++markerRevision;
-        if (result->state == MarkState::pending) {
-            trackingPending = true;
-            startTimer(250);
-        }
     }
     return result;
-}
-std::optional<Frame> Tape::addMarker() {
-    if (auto mark = addShiftedMarker(0)) return mark->frame;
-    return {};
 }
 bool Tape::editHistory(bool redo) {
     std::lock_guard lock(controls);
     if (selected.empty() || !stepMarkerHistory(selected, redo)) return false;
-    const auto info = inspect(selected);
-    const bool live = selected == recorder.folder() && recordingEngaged();
-    if (selected == recorder.folder() && recorder.busy()) {
-        trackingPending = true;
-        startTimer(250);
-        settlePending(!live);
-    } else if (selected == recorder.folder()) {
-        updatePendingMarks(selected, info.frames, info.rate, true);
-    } else {
-        recoverPendingMarks(selected);
-    }
     pin = -1;
     ++markerRevision;
     return true;
@@ -292,10 +237,6 @@ void Tape::processBlock(AudioBuffer<float> &b, MidiBuffer &) {
         }
     const bool offline = isNonRealtime();
     hostTransportStopped = !offline && transportStopped;
-    beat = t.beat;
-    bar = t.bar;
-    meterNum = t.numerator;
-    meterDen = t.denominator;
     recorder.process(b.getArrayOfReadPointers(), b.getNumChannels(), b.getNumSamples(), t, offline);
     if (!offline)
         preview.mix(b.getArrayOfWritePointers(), b.getNumChannels(), b.getNumSamples());
@@ -312,6 +253,10 @@ void Tape::getStateInformation(MemoryBlock &out) {
     } catch (...) {
     }
     x.setAttribute("recordingId", String(recordingId));
+    x.setAttribute("diskReserve", String(settings.reserve));
+    x.setAttribute("lowSpaceWarning", String(settings.lowSpaceWarning));
+    x.setAttribute("criticalSpaceWarning", String(settings.criticalSpaceWarning));
+    x.setAttribute("projectId", String(settings.projectId));
     x.setAttribute("sessionId", String(settings.sessionId));
     x.setAttribute("session", String(settings.sessionLabel));
     x.setAttribute("label", String(settings.label));
@@ -328,8 +273,6 @@ void Tape::getStateInformation(MemoryBlock &out) {
     x.setAttribute("fallbackTempo", settings.fallbackTempo);
     x.setAttribute("fallbackNumerator", settings.fallbackNumerator);
     x.setAttribute("fallbackDenominator", settings.fallbackDenominator);
-    x.setAttribute("backwardMeasures", backwardMeasures);
-    x.setAttribute("forwardMeasures", forwardMeasures);
     x.setAttribute("timecodeOrigin", timecodeOrigin);
     x.setAttribute("first", String(range.first));
     x.setAttribute("end", String(range.end));
@@ -341,7 +284,7 @@ void Tape::setStateInformation(const void *data, int size) {
     if (!x || !x->hasTagName("SketchTape"))
         return;
     std::lock_guard lock(controls);
-    stopRecorder();
+    recorder.stop();
     preview.stop();
     settings.root = x->getStringAttribute("root", String(settings.root.string())).toStdString();
     selected = x->getStringAttribute("recording").toStdString();
@@ -371,6 +314,12 @@ void Tape::setStateInformation(const void *data, int size) {
         }
     }
     settings.sessionId = x->getStringAttribute("sessionId", String(settings.sessionId)).toStdString();
+    settings.reserve = uint64_t(std::clamp<int64_t>(x->getStringAttribute("diskReserve", "536870912").getLargeIntValue(), 64ll<<20, 1024ll<<30));
+    settings.criticalSpaceWarning = uint64_t(std::max<int64_t>(settings.reserve, x->getStringAttribute("criticalSpaceWarning", "5368709120").getLargeIntValue()));
+    settings.lowSpaceWarning = uint64_t(std::max<int64_t>(settings.criticalSpaceWarning, x->getStringAttribute("lowSpaceWarning", "21474836480").getLargeIntValue()));
+    settings.projectId = x->getStringAttribute("projectId").toStdString();
+    // Legacy state has no trustworthy project-wide identity. Assign once and persist.
+    if (settings.projectId.empty()) settings.projectId = uuid();
     settings.sessionLabel = x->getStringAttribute("session").toStdString();
     settings.label = x->getStringAttribute("label").toStdString();
     settings.follow = x->getBoolAttribute("follow");
@@ -387,8 +336,6 @@ void Tape::setStateInformation(const void *data, int size) {
     settings.fallbackTempo = std::isfinite(fallbackTempo) ? jlimit(20., 400., fallbackTempo) : 120.;
     settings.fallbackNumerator = jlimit(1, 32, x->getIntAttribute("fallbackNumerator", 4));
     settings.fallbackDenominator = jlimit(1, 32, x->getIntAttribute("fallbackDenominator", 4));
-    backwardMeasures = jlimit(1, 64, x->getIntAttribute("backwardMeasures", 10));
-    forwardMeasures = jlimit(1, 64, x->getIntAttribute("forwardMeasures", 2));
     const auto origin = x->getDoubleAttribute("timecodeOrigin", 3600);
     timecodeOrigin = std::isfinite(origin) && origin >= 0 && origin < 86400 ? origin : 3600;
     range = {x->getStringAttribute("first").getLargeIntValue(),

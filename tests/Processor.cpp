@@ -90,24 +90,30 @@ int main(int argc, char **argv) {
                   "rearming appends to the same follow tape");
             {
                 std::unique_ptr<AudioProcessorEditor> ui(tape.createEditor());
-                TextButton *action = nullptr, *play = nullptr, *trash = nullptr;
+                TextButton *record = nullptr, *play = nullptr, *trash = nullptr;
                 for (auto *child : ui->getChildren()) {
                     if (auto *button = dynamic_cast<TextButton *>(child)) {
-                        if (button->getTitle() == "Recording action") action = button;
+                        if (button->getTitle() == "Record") record = button;
                         if (button->getTitle() == "Play selection") play = button;
                         if (button->getTitle() == "Delete recording") trash = button;
                     }
                 }
-                check(action && action->getButtonText() == "Disarm Recording", "large follow disarm action");
+                check(record && record->isVisible() && record->getTooltip() == "Disarm", "record button disarms Follow Transport");
                 check(play && !play->isVisible() && !play->isEnabled(), "playback transport hides while armed");
                 check(trash && !trash->isVisible(), "trash is hidden while armed");
                 if (argc == 2) {
                     FileOutputStream out{File{String(argv[1]) + ".armed.png"}};
                     PNGImageFormat().writeImageToStream(ui->createComponentSnapshot(ui->getLocalBounds()), out);
                 }
-                action->onClick();
-                check(action->getButtonText() == "Arm" && !tape.recordingEngaged(), "large action disarms and returns to Arm");
-                check(trash->isVisible() && trash->isEnabled(), "trash is available for a paused, resumable tape");
+                record->onClick();
+                check(record->isVisible() && record->getTooltip() == "Arm" && !tape.recordingEngaged(),
+                      "record stays visible and offers Arm when disarmed");
+                check(play->isVisible() && trash->isVisible() && trash->isEnabled(),
+                      "disarming automatically shows playback and deletion");
+                if (argc == 2) {
+                    FileOutputStream out{File{String(argv[1]) + ".disarmed.png"}};
+                    PNGImageFormat().writeImageToStream(ui->createComponentSnapshot(ui->getLocalBounds()), out);
+                }
                 const auto safetyCheck = [&](const char *error) {
                     try {
                         tape.trashRecording(following);
@@ -147,7 +153,12 @@ int main(int argc, char **argv) {
         for (auto *child : editor->getChildren())
             if (auto *button = dynamic_cast<TextButton *>(child); button && button->getTitle() == "Record")
                 transportRecord = button;
-        check(transportRecord, "transport record button exists");
+        check(transportRecord && transportRecord->isVisible(), "record is available on open");
+        bool playbackVisible = false;
+        for (auto *child : editor->getChildren())
+            if (child->getTitle() == "Play selection")
+                playbackVisible = child->isVisible();
+        check(playbackVisible, "playback controls are visible on open");
         TextButton *mode = nullptr;
         for (auto *child : editor->getChildren())
             if (auto *button = dynamic_cast<TextButton *>(child); button && button->getTitle() == "Recording mode")
@@ -529,11 +540,18 @@ int main(int argc, char **argv) {
                 for (auto *child : library->getChildren())
                     if (auto *list = dynamic_cast<TableListBox *>(child))
                         table = list;
+            // The list now scans on a worker; pump the message loop for its completion.
+            for (int attempt=0; table && table->getNumRows()!=1 && attempt<30; ++attempt) dispatch();
             check(table && table->getNumRows() == 1, "stored recording appears in the table");
+            ToggleButton *projectFilter=nullptr;
+            for(auto *child:library->getChildren()) if(auto *toggle=dynamic_cast<ToggleButton *>(child);
+                toggle && toggle->getButtonText()=="Show only this project's files") projectFilter=toggle;
+            check(projectFilter && projectFilter->getToggleState(), "project scope defaults to checked");
             auto &header = table->getHeader();
-            check(header.getNumColumns(true) == 5 && header.getColumnName(1) == "Project" &&
+            check(header.getNumColumns(true) == 8 && header.getColumnName(1) == "Project" &&
                       header.getColumnName(2) == "Track" && header.getColumnName(3) == "Date" &&
-                      header.getColumnName(4) == "Duration" && header.getColumnName(5) == "Delete",
+                      header.getColumnName(4) == "Duration" && header.getColumnName(5) == "Delete" &&
+                      header.getColumnName(6)=="Title" && header.getColumnName(7)=="Size" && header.getColumnName(8)=="Format / Archive",
                   "recording table shows metadata and a per-recording delete action");
             check(dynamic_cast<TextButton *>(table->getCellComponent(5, 0)), "stored recording has a clickable trash icon");
             for (auto *child : library->getChildren())
@@ -551,6 +569,8 @@ int main(int argc, char **argv) {
             check(foundDeletePreference, "deletion preference is visible in settings");
             settingsButton->onClick();
             check(library->isVisible(), "closing settings returns to the recordings browser");
+            for(int attempt=0;table->getNumRows()!=1 && attempt<30;++attempt)dispatch();
+            check(table->getNumRows()==1,"recording list reloads after settings");
             table->getTableListBoxModel()->sortOrderChanged(4, false);
             if (argc == 2) {
                 FileOutputStream out{File{String(argv[1]) + ".library.png"}};
@@ -613,6 +633,7 @@ int main(int argc, char **argv) {
         check(!b.markerSpace && b.markerHotkey == a.markerHotkey && b.getMarkerMidiDevice().isEmpty() &&
                   b.timecodeOrigin == 1800.5 && b.selected == a.selected && b.range.first == cycle &&
                   b.pin == a.pin && b.settings.instanceId != a.settings.instanceId &&
+                  b.settings.projectId == a.settings.projectId && !b.settings.projectId.empty() &&
                   b.settings.sessionId == a.settings.sessionId && !b.recorder.busy() && !b.preview.playing &&
                   state.getSize() < 4096,
               "restore and duplicate state");

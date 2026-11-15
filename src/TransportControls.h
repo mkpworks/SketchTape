@@ -1,6 +1,7 @@
 #pragma once
 #include "Plugin.h"
 #include "Theme.h"
+#include "RecordingState.h"
 namespace {
 class InputMeter final : public juce::Component, private juce::Timer {
     Tape &tape;
@@ -39,11 +40,19 @@ class InputMeter final : public juce::Component, private juce::Timer {
 enum class TransportKey { first, back, play, pause, stop, record, forward, last };
 class TransportButton final : public juce::TextButton {
     TransportKey key;
+    sketch::RecordIndicator indicator = sketch::RecordIndicator::idle;
+    bool flashOn = false;
 
   public:
     TransportButton(TransportKey k, const char *name) : TextButton(name), key(k) {
         setTitle(name);
         setTooltip(name);
+    }
+    void setRecordIndicator(sketch::RecordIndicator value, bool phase) {
+        if (indicator == value && flashOn == phase) return;
+        indicator = value;
+        flashOn = phase;
+        repaint();
     }
     void paintButton(juce::Graphics &g, bool hover, bool down) override {
         auto r = getLocalBounds().toFloat().reduced(1);
@@ -69,9 +78,13 @@ class TransportButton final : public juce::TextButton {
         switch (key) {
         case TransportKey::record:
             g.setColour(sketch::ui::red);
-            g.fillEllipse(-6, -6, 12, 12);
+            if (indicator == sketch::RecordIndicator::recording ||
+                (indicator == sketch::RecordIndicator::waiting && flashOn))
+                g.fillEllipse(-8, -8, 16, 16);
+            else
+                g.drawEllipse(-8, -8, 16, 16, 1.5f);
             if (getToggleState())
-                g.drawEllipse(-9, -9, 18, 18, 1.5f);
+                g.drawEllipse(-11, -11, 22, 22, 1.5f);
             break;
         case TransportKey::play:
             triangle(0, true);

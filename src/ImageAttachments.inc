@@ -141,6 +141,10 @@ NSDictionary *import(const Path &root,Catalog &c,NSDictionary *args,NSString *fo
         NSMutableDictionary *association=[link mutableCopy];association[@"linkId"]=ns(uuid());association[@"createdUTC"]=now();
         NSMutableDictionary *d=[@{@"version":@1,@"id":identifier,@"revision":@1,@"filename":filename,@"originalFilename":args[@"originalFilename"]?:ns(source.filename().string()),@"source":args[@"source"]?:@"file import",@"createdUTC":now(),@"updatedUTC":now(),@"width":@(verify.width),@"height":@(verify.height),@"mime":mime,@"bytes":@(bytes.length),@"sha256":hash(bytes),@"title":[string(args[@"originalFilename"]?:ns(source.filename().string())) stringByDeletingPathExtension],@"caption":@"",@"notes":@"",@"tags":@[],@"links":@[association],@"metadataStripped":@(stripped)} mutableCopy];
         for(NSString *key in @[@"capturedAt",@"sourceApplication",@"sourceWindowTitle",@"legacyAssetId"])if([args[key] isKindOfClass:NSString.class])d[key]=args[key];
+        // Additive keyframe provenance from trusted native code. Keep string `source` for older readers.
+        if([args[@"keyframeSource"] isKindOfClass:NSDictionary.class])d[@"keyframeSource"]=args[@"keyframeSource"];
+        if([args[@"caption"] isKindOfClass:NSString.class])d[@"caption"]=args[@"caption"];
+        if([args[@"title"] isKindOfClass:NSString.class])d[@"title"]=args[@"title"];
         durableWrite(staging/"image-v1.json",d);fs::rename(staging,folder);published=true;
         int fd=open(owner.c_str(),O_RDONLY|O_DIRECTORY);require(fd>=0,"Image owner unavailable");bool ok=fsync(fd)==0;close(fd);require(ok,"Image publication flush failed");
         index(root,c,folder/"image-v1.json",d);return present(root,c,folder/"image-v1.json",d);
@@ -176,11 +180,14 @@ NSDictionary *handle(const Path &root,Catalog &c,NSString *op,NSDictionary *a){
     if([op isEqual:@"imageStorageStatistics"]){Statement q(c.db,"SELECT count(*),coalesce(sum(size_bytes),0),coalesce(sum(missing),0) FROM images");q.next();uint64_t caches=0;Statement paths(c.db,"SELECT metadata_path FROM images");while(paths.next()){auto folder=inside(root,root/utf(paths.text(0))).parent_path();for(const char *name:{"thumb-small.jpg","thumb.jpg","display.png"}){std::error_code ec;auto size=fs::file_size(folder/name,ec);if(!ec)caches+=size;}}return @{@"count":@(sqlite3_column_int64(q.stmt,0)),@"originalBytes":@(sqlite3_column_int64(q.stmt,1)),@"missing":@(sqlite3_column_int64(q.stmt,2)),@"cacheBytes":@(caches)};}
     if([op isEqual:@"listImages"]){
         NSString *query=[string(a[@"query"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];NSDictionary *scope=a[@"target"]?target(root,c,a[@"target"],false):nil;
+        NSString *relatedRecording=[a[@"relatedRecording"] boolValue]?string(a[@"recordingId"]):@"";
         std::string sql="SELECT DISTINCT i.json,i.missing FROM images i WHERE 1=1";
-        if(scope)sql+=" AND i.id IN (SELECT image_id FROM image_links WHERE target_type=? AND target_id=? AND recording_id=?)";
+        if(relatedRecording.length)sql+=" AND i.id IN (SELECT image_id FROM image_links WHERE recording_id=?)";
+        else if(scope)sql+=" AND i.id IN (SELECT image_id FROM image_links WHERE target_type=? AND target_id=? AND recording_id=?)";
         if(query.length)sql+=" AND i.id IN (SELECT id FROM image_search WHERE image_search MATCH ?)";
         sql+=" ORDER BY i.created_at DESC,i.id LIMIT 200 OFFSET ?";Statement q(c.db,sql.c_str());int n=1;
-        if(scope){q.bind(n++,scope[@"type"]);q.bind(n++,scope[@"id"]);q.bind(n++,scope[@"recordingId"]);}
+        if(relatedRecording.length)q.bind(n++,relatedRecording);
+        else if(scope){q.bind(n++,scope[@"type"]);q.bind(n++,scope[@"id"]);q.bind(n++,scope[@"recordingId"]);}
         if(query.length){NSMutableArray *terms=[NSMutableArray array];for(NSString *term in [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])if(term.length)[terms addObject:[NSString stringWithFormat:@"\"%@\"",[term stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""]]];q.bind(n++,[terms componentsJoinedByString:@" AND "]);}
         sqlite3_bind_int(q.stmt,n,std::max(0,[a[@"offset"] intValue]));NSMutableArray *images=[NSMutableArray array];while(q.next()){NSMutableDictionary *d=[[NSJSONSerialization JSONObjectWithData:[q.text(0) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] mutableCopy];d[@"missing"]=@(sqlite3_column_int(q.stmt,1));[images addObject:d];}return @{@"images":images};
     }

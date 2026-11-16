@@ -7,6 +7,8 @@
 #include "Theme.h"
 #include "TransportControls.h"
 #include "Updates.h"
+#include "WorkspaceHost.h"
+#include <juce_gui_extra/juce_gui_extra.h>
 #include <cstdio>
 #include <future>
 #include <thread>
@@ -1469,7 +1471,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
     Array<MidiDeviceInfo> midiDevices;
     bool learningHotkey = false;
     bool settingsOpen = false;
+    bool editorOpen = false;
     bool returnToRecordings = false;
+    NSViewComponent workspaceComponent;
+    SketchWorkspaceHandle workspace = nullptr;
     TooltipWindow tooltips{this};
     TextEditor label, session, maximumLength;
     Label title, state, time, track, detail, storageStatus;
@@ -1496,8 +1501,179 @@ class Editor final : public AudioProcessorEditor, private Timer {
     Label publisher;
     TooltipWindow tips{this, 500};
     bool canUseMarkerKeys() const {
-        return mark.isEnabled() && !settingsOpen && hasKeyboardFocus(true) &&
+        return mark.isEnabled() && !settingsOpen && !editorOpen && hasKeyboardFocus(true) &&
                !getCurrentlyModalComponent() && !dynamic_cast<TextEditor *>(getCurrentlyFocusedComponent());
+    }
+    void closeWorkspaceEditor() {
+        if (workspace)
+            sketch_workspace_flush(workspace);
+        editorOpen = false;
+        workspaceComponent.setVisible(false);
+        for (auto *c : getChildren())
+            if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
+                c != &settingsPage && c != &recordings && c != &workspaceComponent)
+                c->setVisible(!settingsOpen);
+        update();
+        resized();
+    }
+    static char *workspaceActionThunk(void *context, const char *action, const char *argumentsJSON, char **errorOut) {
+        auto *self = static_cast<Editor *>(context);
+        return self->handleWorkspaceAction(action, argumentsJSON, errorOut);
+    }
+    char *handleWorkspaceAction(const char *action, const char *argumentsJSON, char **errorOut) {
+        const String name(action ? action : "");
+        var args = JSON::parse(String(argumentsJSON ? argumentsJSON : "{}"));
+        try {
+            if (name == "play" || name == "pause" || name == "seek") {
+                if (t.recordingEngaged()) {
+                    if (errorOut) *errorOut = strdup("Playback is unavailable while recording");
+                    return nullptr;
+                }
+                std::lock_guard lock(t.controls);
+                if (name == "seek") {
+                    const double seconds = args.getProperty("seconds", 0.0);
+                    const double rate = wave.info.rate > 0 ? wave.info.rate : t.settings.rate;
+                    seekTo(Frame(seconds * rate));
+                } else if (name == "play") {
+                    if (t.preview.playing.load() && t.preview.paused.load())
+                        t.preview.paused = false;
+                    else if (!t.preview.playing.load() && !loaded.empty())
+                        cueTape(0);
+                } else if (name == "pause") {
+                    if (t.preview.playing.load())
+                        t.preview.paused = true;
+                }
+                return strdup("{\"ok\":true}");
+            }
+            if (name == "openInLibrary") {
+                if (workspace) sketch_workspace_flush(workspace);
+                String recording = args.getProperty("recordingId", String()).toString();
+                String visual = args.getProperty("visualId", String()).toString();
+                if (recording.isEmpty()) {
+                    try {
+                        if (!t.selected.empty()) recording = String(inspect(t.selected).id);
+                    } catch (...) {}
+                }
+                URL url = libraryURL(recording, {}, visual, true);
+                if (!url.launchInDefaultBrowser()) {
+                    if (errorOut)
+                        *errorOut = strdup("Open SketchTape Library.app once from Finder to register it, then try again.");
+                    return nullptr;
+                }
+                return strdup("{\"ok\":true}");
+            }
+            if (name == "reveal") {
+                std::lock_guard lock(t.controls);
+                if (t.selected.empty()) {
+                    if (errorOut) *errorOut = strdup("No recording is selected");
+                    return nullptr;
+                }
+                File(String(t.selected.string())).revealToUser();
+                return strdup("{\"ok\":true}");
+            }
+            if (name == "chooseVideo" || name == "importImage") {
+                if (errorOut)
+                    *errorOut = strdup(name == "chooseVideo"
+                                           ? "Choose Video is available in the shared editor after the recording is enrolled"
+                                           : "Import Image from the Library app or use paste where supported");
+                // AU opens native panels through the workspace host path in a follow-up; Library handles pickers today.
+                return strdup("{\"cancelled\":true}");
+            }
+            if (errorOut) *errorOut = strdup("Unsupported host action");
+            return nullptr;
+        } catch (const std::exception &e) {
+            if (errorOut) *errorOut = strdup(e.what());
+            return nullptr;
+        }
+    }
+    URL libraryURL(const String &recording, const String &marker = {}, const String &visual = {},
+                   bool editorRoute = false) {
+        String root, project, projectName;
+        {
+            std::lock_guard lock(t.controls);
+            root = String(t.settings.root.string());
+            project = String(t.settings.projectId);
+            projectName = String(t.settings.sessionLabel);
+        }
+        URL url("sketchtape-library://open");
+        url = url.withParameter("root", root)
+                 .withParameter("project", project)
+                 .withParameter("projectName", projectName)
+                 .withParameter("recording", recording);
+        if (editorRoute)
+            url = url.withParameter("route", "editor");
+        if (visual.isNotEmpty())
+            url = url.withParameter("visual", visual);
+        if (marker.isNotEmpty()) {
+            url = url.withParameter("imageTargetType", "marker").withParameter("imageTargetId", marker);
+            if (visual.isEmpty())
+                url = url.withParameter("anchorType", "marker").withParameter("anchorId", marker);
+        } else if (recording.isNotEmpty()) {
+            url = url.withParameter("imageTargetType", "recording").withParameter("imageTargetId", recording);
+        } else {
+            url = url.withParameter("imageTargetType", "project").withParameter("imageTargetId", project);
+        }
+        return url;
+    }
+    void openWorkspaceEditor(const sketch::Path &tapePath, const String &marker = {}, const String &visual = {}) {
+        String recording;
+        try {
+            recording = String(inspect(tapePath).id);
+        } catch (const std::exception &e) {
+            message = e.what();
+            return;
+        }
+        if (recording.isEmpty()) {
+            message = "Select a recording before opening the editor.";
+            return;
+        }
+        sketch::Path root;
+        {
+            std::lock_guard lock(t.controls);
+            root = t.settings.root;
+        }
+        // Enroll the trusted AU tape path when the catalog does not yet contain it.
+        try {
+            char *catalog = sketch_catalog_path(root.string().c_str());
+            DynamicObject::Ptr args = new DynamicObject();
+            args->setProperty("path", String(tapePath.string()));
+            args->setProperty("id", recording);
+            DynamicObject::Ptr request = new DynamicObject();
+            request->setProperty("version", 1);
+            request->setProperty("operation", "enrollRecording");
+            request->setProperty("arguments", var(args.get()));
+            const String body = JSON::toString(var(request.get()));
+            if (char *result = sketch_library_request(root.string().c_str(), catalog ? catalog : "", body.toRawUTF8()))
+                sketch_library_free(result);
+            sketch_catalog_path_free(catalog);
+        } catch (...) {
+        }
+        if (!workspace) {
+            workspace = sketch_workspace_create();
+            sketch_workspace_set_close_handler(workspace, [](void *ctx) {
+                static_cast<Editor *>(ctx)->closeWorkspaceEditor();
+            }, this);
+            sketch_workspace_set_action_handler(workspace, &Editor::workspaceActionThunk, this);
+            workspaceComponent.setView(sketch_workspace_nsview(workspace));
+            sketch_workspace_load(workspace);
+        }
+        DynamicObject::Ptr caps = new DynamicObject();
+        caps->setProperty("screenshot", false);
+        caps->setProperty("chooseVideo", true);
+        caps->setProperty("openInLibrary", true);
+        caps->setProperty("host", "au");
+        sketch_workspace_set_context(workspace, root.string().c_str(), recording.toRawUTF8(),
+                                     visual.toRawUTF8(), JSON::toString(var(caps.get())).toRawUTF8());
+        editorOpen = true;
+        settingsOpen = false;
+        settingsPage.setVisible(false);
+        for (auto *c : getChildren())
+            if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
+                c != &workspaceComponent && c != &recordings)
+                c->setVisible(false);
+        workspaceComponent.setVisible(true);
+        resized();
+        workspaceComponent.grabKeyboardFocus();
     }
     bool canMarkWithSpace() const {
         return t.markerSpace && t.isPreviewOnlyPlaying() && canUseMarkerKeys();
@@ -1784,21 +1960,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
         actions.addItem(String::fromUTF8("Notes and colour…"), onMarker([](Editor &editor, const Marker &item, const sketch::Path &path) {
             editor.editNotes(item, path);
         }));
-        actions.addItem("Add Screenshot / View Images", onMarker([](Editor &editor, const Marker &item, const sketch::Path &) {
-            editor.openImages(String(item.uuid));
+        actions.addItem("Open Editor / Images", onMarker([](Editor &editor, const Marker &item, const sketch::Path &path) {
+            editor.openWorkspaceEditor(path, String(item.uuid));
         }));
         return actions;
     }
     void openImages(const String &marker = {}) {
+        // Project gallery fallback when no recording is selected — keep the external Library URL.
         String recording;
         try { if (!t.selected.empty()) recording = String(inspect(t.selected).id); } catch (...) {}
-        const String project(t.settings.projectId);
-        URL url("sketchtape-library://open");
-        url = url.withParameter("root", String(t.settings.root.string()))
-                 .withParameter("project", project).withParameter("projectName", String(t.settings.sessionLabel))
-                 .withParameter("recording", recording)
-                 .withParameter("imageTargetType", marker.isNotEmpty() ? "marker" : recording.isNotEmpty() ? "recording" : "project")
-                 .withParameter("imageTargetId", marker.isNotEmpty() ? marker : recording.isNotEmpty() ? recording : project);
+        if (recording.isNotEmpty() && marker.isEmpty()) {
+            openWorkspaceEditor(t.selected);
+            return;
+        }
+        URL url = libraryURL(recording, marker);
         if (!url.launchInDefaultBrowser()) message = "Open SketchTape Library.app once from Finder to register image actions.";
     }
     void showMarkerMenu(const Marker &marker, Point<int> screenPosition) {
@@ -2126,7 +2301,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         follow.setToggleState(t.settings.follow, dontSendNotification);
         freeRecord.setToggleState(!t.settings.follow, dontSendNotification);
         newRecording.setTooltip("Start a new tape with the current recording mode");
-        const bool controlsVisible = !settingsOpen;
+        const bool controlsVisible = !settingsOpen && !editorOpen;
         const bool canTrash = controlsVisible && !engaged && !t.selected.empty();
         trash.setVisible(canTrash);
         trash.setEnabled(canTrash && !(job.valid() && preparedSource == t.selected));
@@ -2385,17 +2560,30 @@ class Editor final : public AudioProcessorEditor, private Timer {
             message = "Project association saved for new recordings. Existing tapes keep their association.";
             t.updateHostDisplay();
         };
-        recordings.onImages = [this] { std::lock_guard lock(t.controls); openImages(); };
+        recordings.onImages = [this] {
+            sketch::Path selected;
+            {
+                std::lock_guard lock(t.controls);
+                selected = t.selected;
+            }
+            if (selected.empty()) {
+                message = "Select a recording before opening the editor.";
+                return;
+            }
+            openWorkspaceEditor(selected);
+        };
         recordings.onLibrary = [this] {
-            std::lock_guard lock(t.controls);
             String id;
-            try { if (!t.selected.empty()) id = String(inspect(t.selected).id); } catch (...) {}
-            URL url("sketchtape-library://open");
-            url = url.withParameter("root", String(t.settings.root.string()))
-                     .withParameter("project", String(t.settings.projectId)).withParameter("recording", id);
+            try {
+                std::lock_guard lock(t.controls);
+                if (!t.selected.empty()) id = String(inspect(t.selected).id);
+            } catch (...) {}
+            URL url = libraryURL(id, {}, {}, true);
             if (!url.launchInDefaultBrowser())
                 message = "Open SketchTape Library.app once from Finder to register it, then try again.";
         };
+        addChildComponent(workspaceComponent);
+        workspaceComponent.setVisible(false);
         recordings.onSelect = [this](const sketch::Path &path) {
             std::lock_guard lock(t.controls);
             t.preview.stop();
@@ -2793,12 +2981,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 licenseStatus.setText(String(LicenseManager::shared().statusMessage()),
                                       dontSendNotification);
             }
+            if (editorOpen)
+                closeWorkspaceEditor();
             settingsOpen = !settingsOpen;
             for (auto *c : getChildren())
                 if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
-                    c != &settingsPage && c != &recordings)
+                    c != &settingsPage && c != &recordings && c != &workspaceComponent)
                     c->setVisible(!settingsOpen);
             settingsPage.setVisible(settingsOpen);
+            workspaceComponent.setVisible(false);
             settingsButton.setButtonText(settingsOpen ? (returnToRecordings ? "Back to Recordings" : "Back to Tape")
                                                       : "Settings");
             update();
@@ -2812,9 +3003,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
         update();
         startTimerHz(5);
     }
-    ~Editor() override { setLookAndFeel(nullptr); }
+    ~Editor() override {
+        if (workspace) {
+            sketch_workspace_set_close_handler(workspace, nullptr, nullptr);
+            sketch_workspace_set_action_handler(workspace, nullptr, nullptr);
+            workspaceComponent.setView(nullptr);
+            sketch_workspace_destroy(workspace);
+            workspace = nullptr;
+        }
+        setLookAndFeel(nullptr);
+    }
     bool keyPressed(const KeyPress &k) override {
         std::lock_guard lock(t.controls);
+        if (editorOpen)
+            return false;
         if (learningHotkey && markerHotkey.hasKeyboardFocus(true)) {
             if (k.isKeyCode(KeyPress::spaceKey))
                 return true;
@@ -2845,7 +3047,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
     }
     void paint(Graphics &g) override {
         g.fillAll(background);
-        if (!settingsOpen && follow.getHeight() > 0 && mark.getHeight() > 0) {
+        if (!settingsOpen && !editorOpen && follow.getHeight() > 0 && mark.getHeight() > 0) {
             auto band = follow.getBounds().getUnion(mark.getBounds());
             band = band.expanded(roundToInt(getWidth() * 0.006f), roundToInt(getHeight() * 0.006f));
             g.setColour(panel);
@@ -2858,6 +3060,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
         const float gap = getHeight() * 0.008f;
         const float cellGap = getWidth() * 0.006f;
         auto area = getLocalBounds().toFloat().reduced(padX, padY);
+        if (editorOpen) {
+            const auto headerBottom = title.getBottom() > 0 ? title.getBottom() + roundToInt(gap) : roundToInt(getHeight() * 0.08f);
+            workspaceComponent.setBounds(roundToInt(padX), headerBottom,
+                                         roundToInt(getWidth() - padX * 2.f),
+                                         std::max(1, roundToInt(getHeight() - headerBottom - padY)));
+        }
         auto cell = [&](Component &c, float weight) {
             return FlexItem(c).withFlex(weight).withMargin(FlexItem::Margin(0, cellGap, 0, 0));
         };

@@ -1,12 +1,13 @@
 import AppKit
 import WebKit
 import AVFoundation
-import CryptoKit
+import UniformTypeIdentifiers
 import Darwin
 
 final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var web: WKWebView!
+    let recorderPanel = RecorderPanel(frame: .zero)
     lazy var attachments = AttachmentController(app: self)
     var attachmentContext: [String: String] = [:]
     var root = URL(fileURLWithPath: UserDefaults.standard.string(forKey: "libraryRoot") ?? NSHomeDirectory() + "/Music/Sketch Tape", isDirectory: true)
@@ -40,7 +41,27 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 780), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "SketchTape Library"; window.minSize = NSSize(width: 880, height: 600)
         window.delegate = self
-        window.contentView = web; window.center(); window.makeKeyAndOrderFront(nil)
+        let container = NSView(frame: .zero)
+        recorderPanel.translatesAutoresizingMaskIntoConstraints = false
+        web.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(recorderPanel)
+        container.addSubview(web)
+        NSLayoutConstraint.activate([
+            recorderPanel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            recorderPanel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            recorderPanel.topAnchor.constraint(equalTo: container.topAnchor),
+            recorderPanel.heightAnchor.constraint(equalToConstant: 48),
+            web.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            web.topAnchor.constraint(equalTo: recorderPanel.bottomAnchor),
+            web.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        recorderPanel.libraryRoot = root
+        recorderPanel.onTapeFinalized = { [weak self] folder in
+            self?.selected = URL(fileURLWithPath: folder.path).lastPathComponent
+            self?.web.evaluateJavaScript("window.reloadContext && window.reloadContext()")
+        }
+        window.contentView = container; window.center(); window.makeKeyAndOrderFront(nil)
         web.loadFileURL(webRoot.appendingPathComponent("index.html"), allowingReadAccessTo: webRoot)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -69,23 +90,30 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             } catch { attachments.announce(nil, "Save current notes before switching context: \(error.localizedDescription)") }
         }
     }
+    var launchGeneration = 0
+    var pendingVisual = ""
+    var pendingRoute = ""
     func applyLaunchURLs(_ urls: [URL]) {
         guard let url = urls.first, url.scheme == "sketchtape-library", let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let values = components.queryItems ?? []
+        let generation = { launchGeneration += 1; return launchGeneration }()
         // Only an explicit plugin launch URL can select a filesystem root; JavaScript cannot.
-        if let path = values.first(where: { $0.name == "root" })?.value, path.hasPrefix("/") {
+            if let path = values.first(where: { $0.name == "root" })?.value, path.hasPrefix("/") {
             root = URL(fileURLWithPath: path, isDirectory: true)
             UserDefaults.standard.set(path, forKey: "libraryRoot")
+            recorderPanel.libraryRoot = root
         }
         project = values.first(where: { $0.name == "project" })?.value ?? ""
         selected = values.first(where: { $0.name == "recording" })?.value ?? ""
+        pendingVisual = values.first(where: { $0.name == "visual" })?.value ?? ""
+        pendingRoute = values.first(where: { $0.name == "route" })?.value ?? ""
         attachmentContext = [:]
         if let type = values.first(where: { $0.name == "imageTargetType" })?.value,
            let id = values.first(where: { $0.name == "imageTargetId" })?.value {
             attachmentContext = ["type": type, "id": id, "recordingId": type == "project" ? "" : selected]
         }
         if let name = values.first(where: { $0.name == "projectName" })?.value, !name.isEmpty, UUID(uuidString: project) != nil {
-            let launchRoot = root, launchProject = project
+            let launchRoot = root, launchProject = project, launchSelected = selected, launchVisual = pendingVisual, launchRoute = pendingRoute
             worker.async {
                 do {
                     let result = try self.nativeRequest("listProjects", [:], root: launchRoot)
@@ -94,12 +122,27 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                         _ = try self.nativeRequest("saveProject", ["id": launchProject, "name": name], root: launchRoot)
                     }
                     DispatchQueue.main.async {
-                        if self.root == launchRoot, self.project == launchProject { self.web?.evaluateJavaScript("window.reloadContext && window.reloadContext()") }
+                        guard generation == self.launchGeneration, self.root == launchRoot, self.project == launchProject else { return }
+                        self.finishLaunch(selected: launchSelected, visual: launchVisual, route: launchRoute)
                     }
                 } catch { DispatchQueue.main.async { self.attachments.announce(nil, error.localizedDescription) } }
             }
-        } else if let web { web.evaluateJavaScript("window.reloadContext && window.reloadContext()") }
+        } else {
+            finishLaunch(selected: selected, visual: pendingVisual, route: pendingRoute)
+        }
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+    func finishLaunch(selected recordingId: String, visual: String, route: String) {
+        if route == "editor", !recordingId.isEmpty, let web {
+            let script = "window.openSharedEditor && window.openSharedEditor(\(jsonString(recordingId)), \(jsonString(visual)))"
+            web.evaluateJavaScript(script)
+        } else if let web {
+            web.evaluateJavaScript("window.reloadContext && window.reloadContext()")
+        }
+    }
+    func jsonString(_ value: String) -> String {
+        let data = try? JSONSerialization.data(withJSONObject: value, options: [])
+        return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(action.request.url?.standardizedFileURL == webRoot.appendingPathComponent("index.html").standardizedFileURL ? .allow : .cancel)
@@ -112,7 +155,7 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         let arguments = body["arguments"] as? [String: Any] ?? [:]
         if attachments.handle(operation, arguments: arguments, reply: replyHandler) { return }
         if operation == "context" {
-            replyHandler(["root": root.path, "projectId": project, "recordingId": selected, "attachmentContext": attachmentContext], nil); return
+            replyHandler(["root": root.path, "projectId": project, "recordingId": selected, "attachmentContext": attachmentContext, "visualId": pendingVisual, "route": pendingRoute], nil); return
         }
         if operation == "chooseLibrary" {
             let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
@@ -132,26 +175,103 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             let state: [String: Any] = ["position": player?.currentTime ?? 0, "duration": player?.duration ?? 0, "playing": (player?.isPlaying ?? false) as Bool]
             replyHandler(state, nil); return
         }
-        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave"]
+        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction"]
         guard allowed.contains(operation) else { replyHandler(nil, "Unsupported operation"); return }
+        if operation == "editorContext" {
+            replyHandler(["root": root.path, "recordingId": selected, "visualId": pendingVisual, "generation": 1, "route": pendingRoute.isEmpty ? "library" : pendingRoute, "capabilities": ["screenshot": true, "chooseVideo": true, "openInLibrary": false, "host": "library"]], nil)
+            return
+        }
+        if operation == "editorHostAction" {
+            let action = arguments["action"] as? String ?? ""
+            if action == "chooseVideo" {
+                let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+                panel.beginSheetModal(for: window) { response in
+                    guard response == .OK, let url = panel.url else { replyHandler(["cancelled": true], nil); return }
+                    self.worker.async {
+                        do {
+                            let published = try self.nativeRequest("publishVideoSource", ["id": self.selected, "path": url.path, "label": url.lastPathComponent], root: self.root)
+                            DispatchQueue.main.async { replyHandler(published, nil) }
+                        } catch { DispatchQueue.main.async { replyHandler(nil, error.localizedDescription) } }
+                    }
+                }
+                return
+            }
+            if action == "play" || action == "pause" || action == "resume" || action == "stop" || action == "seek" {
+                switch action {
+                case "pause": player?.pause()
+                case "resume", "play":
+                    if let player, !player.isPlaying { player.play() }
+                case "stop": stopPlayback()
+                case "seek":
+                    if let seconds = arguments["seconds"] as? Double, seconds.isFinite {
+                        player?.currentTime = max(0, min(seconds, player?.duration ?? 0))
+                    }
+                default: break
+                }
+                replyHandler(["position": player?.currentTime ?? 0, "duration": player?.duration ?? 0, "playing": player?.isPlaying ?? false], nil)
+                return
+            }
+            if action == "reveal" {
+                do {
+                    let result = try nativeRequest("getRevealAsset", ["id": selected], root: root)
+                    if let path = result["path"] as? String {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                    }
+                    replyHandler(["ok": true], nil)
+                } catch {
+                    replyHandler(nil, error.localizedDescription)
+                }
+                return
+            }
+            replyHandler(["ok": true], nil)
+            return
+        }
+        if operation == "loadEditor" {
+            let id = arguments["id"] as? String ?? selected
+            worker.async {
+                do {
+                    let recording = try self.nativeRequest("getRecording", ["id": id], root: self.root)
+                    let markers = try self.nativeRequest("getMarkers", ["id": id], root: self.root)
+                    let visuals = try self.nativeRequest("listImages", ["recordingId": id, "relatedRecording": true, "offset": arguments["offset"] ?? 0], root: self.root)
+                    var payload: [String: Any] = [
+                        "recording": recording["recording"] as Any,
+                        "markers": markers["markers"] as Any,
+                        "ideas": markers["ideas"] as Any,
+                        "visuals": visuals["images"] as Any,
+                        "generation": 1
+                    ]
+                    if let visualId = arguments["visualId"] as? String, !visualId.isEmpty {
+                        if let focused = try? self.nativeRequest("getImage", ["id": visualId], root: self.root) {
+                            payload["focusedVisual"] = focused["image"] as Any
+                        }
+                    }
+                    DispatchQueue.main.async { replyHandler(payload, nil) }
+                } catch { DispatchQueue.main.async { replyHandler(nil, error.localizedDescription) } }
+            }
+            return
+        }
         let libraryRoot = root
-        let digest = SHA256.hash(data: Data(libraryRoot.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let catalog = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sketch Tape/Catalogs/\(digest).sqlite")
+        let catalogPath = sketch_catalog_path(libraryRoot.path).map { path -> String in
+            defer { sketch_catalog_path_free(path) }
+            return String(cString: path)
+        } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sketch Tape/Catalogs/unknown.sqlite").path
         var native = body
         if operation == "play" { native["operation"] = "getPlaybackAsset" }
         if operation == "revealInFinder" { native["operation"] = "getRevealAsset" }
+        if operation == "saveRecordingFields" { native["operation"] = "updateRecordingMetadata" }
+        if operation == "saveVisualFields" { native["operation"] = "updateImageMetadata" }
         let queue = ["getJobs", "cancelJob"].contains(operation) ? statusWorker : ["executeJob", "exportCollectionToMusic", "archiveLossless", "exportAAC", "exportWave", "play"].contains(operation) ? jobWorker : worker
         queue.async {
             do {
                 let data = try JSONSerialization.data(withJSONObject: native)
                 let json = String(decoding: data, as: UTF8.self)
-                guard let result = sketch_library_request(libraryRoot.path, catalog.path, json) else { throw NSError(domain: "Library", code: 1) }
+                guard let result = sketch_library_request(libraryRoot.path, catalogPath, json) else { throw NSError(domain: "Library", code: 1) }
                 let responseData = Data(bytes: result, count: strlen(result)); sketch_library_free(result)
                 guard let response = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else { throw NSError(domain: "Library", code: 2) }
                 if operation == "createJob", let jobID = response["jobId"] as? String {
                     self.jobWorker.async {
                         let job: [String: Any] = ["version": 1, "operation": "executeJob", "arguments": ["id": jobID]]
-                        if let data = try? JSONSerialization.data(withJSONObject: job), let result = sketch_library_request(libraryRoot.path, catalog.path, String(decoding: data, as: UTF8.self)) { sketch_library_free(result) }
+                        if let data = try? JSONSerialization.data(withJSONObject: job), let result = sketch_library_request(libraryRoot.path, catalogPath, String(decoding: data, as: UTF8.self)) { sketch_library_free(result) }
                     }
                 }
                 DispatchQueue.main.async {

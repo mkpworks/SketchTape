@@ -2,7 +2,6 @@ import AppKit
 import WebKit
 import ImageIO
 import UniformTypeIdentifiers
-import CryptoKit
 
 struct AttachmentError: LocalizedError {
     let message: String
@@ -27,11 +26,12 @@ final class AttachmentWebView: WKWebView {
 extension LibraryApp {
     // Filesystem paths enter this private native service only from trusted pickers/pasteboards.
     func nativeRequest(_ operation: String, _ arguments: [String: Any], root libraryRoot: URL) throws -> [String: Any] {
-        let digest = SHA256.hash(data: Data(libraryRoot.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let catalog = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sketch Tape/Catalogs/\(digest).sqlite")
+        guard let catalogC = sketch_catalog_path(libraryRoot.path) else { throw AttachmentError("Catalog path unavailable") }
+        defer { sketch_catalog_path_free(catalogC) }
+        let catalog = String(cString: catalogC)
         let body: [String: Any] = ["version": 1, "operation": operation, "arguments": arguments]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
-        guard let result = sketch_library_request(libraryRoot.path, catalog.path, json) else { throw AttachmentError("Native image service is unavailable") }
+        guard let result = sketch_library_request(libraryRoot.path, catalog, json) else { throw AttachmentError("Native image service is unavailable") }
         defer { sketch_library_free(result) }
         guard let response = try JSONSerialization.jsonObject(with: Data(bytes: result, count: strlen(result))) as? [String: Any] else { throw AttachmentError("Invalid image service response") }
         if let error = response["error"] as? String { throw AttachmentError(error) }

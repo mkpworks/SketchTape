@@ -129,8 +129,15 @@ int main() {
             }
             call(@"rebuild", @{});
             check([call(@"listRecordings", @{})[@"recordings"] count] == 1, "Corrupt catalog rebuild failed");
+            auto unified = call(@"searchLibrary", @{@"query" : @"chorus", @"limit" : @20});
+            check([unified[@"hits"] count] >= 1, "Unified search missed recording notes");
+            auto enrolled = call(@"enrollRecording", @{@"path" : [NSString stringWithUTF8String:(root / "moved").c_str()],
+                                                       @"id" : identifier});
+            check([enrolled[@"enrolled"] boolValue], "Trusted tape enrollment failed");
+            auto sources = call(@"listVideoSources", @{@"id" : identifier});
+            check([sources[@"sources"] isKindOfClass:NSArray.class], "Video source listing failed");
             std::cout << "Library persistence, search, revisions, rebuild, relocation, duplicate identity, "
-                         "collections and export passed\n";
+                         "collections, export, unified search and enrollment passed\n";
             fs::remove_all(root);
             return 0;
         } catch (const std::exception &e) {

@@ -89,14 +89,22 @@ list=async()=>{
     }
 };
 const audioShow=show;
-show=async(id)=>{await audioShow(id);let detail=await api('getMarkers',{id});imageMarkers=detail.markers;imageIdeas=detail.ideas;updateImageTargets();await setImageTarget({type:'recording',id,recordingId:id});
-    for(const [element,items,type] of [[$('markers'),imageMarkers,'marker'],[$('ideas'),imageIdeas,'idea']]){let existing=[...element.children];items.forEach((item,i)=>{let original=existing[i];if(!original)return;original.insertAdjacentElement('afterend',button('Images',()=>setImageTarget({type,id:item.id,recordingId:id})));});}
+show=async(id, visualId)=>{
+  if(window.openSharedEditor){await window.openSharedEditor(id, visualId||'');return;}
+  await audioShow(id, visualId);
+  let detail=await api('getMarkers',{id});imageMarkers=detail.markers;imageIdeas=detail.ideas;updateImageTargets();
+  await setImageTarget({type:'recording',id,recordingId:id});
+  for(const [element,items,type] of [[$('markers'),imageMarkers,'marker'],[$('ideas'),imageIdeas,'idea']]){
+    let existing=[...element.children];
+    items.forEach((item,i)=>{let original=existing[i];if(!original)return;original.insertAdjacentElement('afterend',button('Images',()=>setImageTarget({type,id:item.id,recordingId:id})));});
+  }
 };
+window.refreshImagesView=refreshImages;
 // Keep marker navigation and image selection separate: neither changes marker/Idea coordinates.
 $('projectDescription').oninput=()=>{projectDirty=true;$('projectSaveState').textContent='Pending…';clearTimeout(projectSaveTimer);projectSaveTimer=setTimeout(()=>flushProjectNotes().catch(e=>imageMessage(String(e),true)),500);};
 for(const field of ['imageTitle','imageCaption','imageNotes','imageTags'])$(field).oninput=()=>{imageDirty=true;$('imageSaveState').textContent='Pending…';clearTimeout(imageSaveTimer);imageSaveTimer=setTimeout(()=>flushImageEdits().catch(e=>imageMessage(String(e),true)),500);};
-$('projectImages').onclick=run(()=>setImageTarget({type:'project',id:projectId,recordingId:''}));
-$('allImages').onclick=run(async()=>{await flush();await setImageTarget(null);$('imageSection').scrollIntoView({block:'start'});});
+$('projectImages').onclick=run(async()=>{await setImageTarget({type:'project',id:projectId,recordingId:''});$('recordingsSection').hidden=true;$('imageSection').hidden=false;});
+$('allImages').onclick=run(async()=>{await flush();await setImageTarget(null);$('recordingsSection').hidden=true;$('imageSection').hidden=false;$('toolsSection').hidden=true;});
 $('imageContext').onchange=run(()=>setImageTarget($('imageContext').value===''?null:imageTargets[Number($('imageContext').value)]));
 $('pasteImage').onclick=run(()=>importImages('pasteImage'));$('addImage').onclick=run(()=>importImages('addImages'));$('captureImage').onclick=run(()=>importImages('captureScreenshot'));$('capturePrivacy').onclick=run(()=>api('screenPrivacySettings'));
 $('imageRefresh').onclick=run(refreshImages);$('imageSearch').oninput=()=>{clearTimeout($('imageSearch').timer);$('imageSearch').timer=setTimeout(run(async()=>{imageOffset=0;await refreshImages();}),250);};

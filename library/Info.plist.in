@@ -10,6 +10,9 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSAppleEventsUsageDescription</key><string>SketchTape Library imports the recordings you select into your personal Music library and creates your chosen playlists.</string>
+<key>NSMicrophoneUsageDescription</key><string>SketchTape records from the microphone or audio interface you select in the standalone recorder.</string>
+<key>NSAudioCaptureUsageDescription</key><string>SketchTape captures system or app audio you explicitly select in the standalone recorder.</string>
+<key>NSScreenCaptureUsageDescription</key><string>SketchTape captures the screen or window you select, with audio, for keyframe-linked recordings.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>SketchTape Library</string><key>CFBundleURLSchemes</key><array><string>sketchtape-library</string></array></dict></array>
 </dict></plist>

@@ -7,10 +7,25 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+
+@interface SketchPreviewToken : NSObject
+@property(nonatomic, copy) NSString *token;
+@property(nonatomic, copy) NSString *sourceId;
+@property(nonatomic, copy) NSString *recordingId;
+@property(nonatomic, assign) int64_t requestedValue;
+@property(nonatomic, assign) int64_t actualValue;
+@property(nonatomic, assign) int32_t timescale;
+@property(nonatomic, strong) NSData *jpeg;
+@property(nonatomic, strong) NSDate *created;
+@end
+@implementation SketchPreviewToken
+@end
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <map>
 #include <set>
 #include <sqlite3.h>
@@ -347,6 +362,11 @@ NSDictionary *portable(const Path &root, const char *filename) {
     return d;
 }
 #include "ImageAttachments.inc"
+#include "VideoKeyframe.inc"
+
+NSString *ftsMatchQuery(NSString *query) {
+    return videoKeyframe::ftsQuery(query);
+}
 
 NSString *appleQuote(NSString *value) {
     auto escaped = [value stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
@@ -380,6 +400,89 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
     for (NSString *key in @[ @"revision", @"favorites", @"offset", @"limit", @"album" ])
         require(!a[key] || [a[key] isKindOfClass:NSNumber.class], "Invalid numeric argument");
     if (auto result=imageAttachments::handle(root,c,op,a)) return result;
+    if (auto result=videoKeyframe::handle(root,c,op,a)) return result;
+    if ([op isEqual:@"enrollRecording"]) {
+        // Trusted native hosts only. JavaScript never supplies filesystem paths.
+        NSString *pathArg = string(a[@"path"]);
+        require(pathArg.length > 0, "Recording path is required");
+        Path path(utf(pathArg));
+        require(fs::is_directory(path) && !fs::is_symlink(path), "Recording folder is unavailable");
+        require(fs::canonical(path).parent_path() == fs::canonical(root), "Recording is outside the selected library");
+        auto manifest = read(path / "recording.json");
+        NSString *identifier = string(manifest[@"recording"]);
+        require(identifier.length > 0 && identifier.length <= 128, "Invalid recording identity");
+        if (string(a[@"id"]).length)
+            require([identifier isEqual:string(a[@"id"])], "Recording identity does not match");
+        transactionIndex(c, path);
+        return @{@"recording" : record(path), @"enrolled" : @YES};
+    }
+    if ([op isEqual:@"searchLibrary"]) {
+        NSString *query = [string(a[@"query"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *project = string(a[@"projectId"]);
+        bool favorites = [a[@"favorites"] boolValue];
+        int limit = std::clamp(a[@"limit"] ? [a[@"limit"] intValue] : 50, 1, 200);
+        int offset = std::max(0, [a[@"offset"] intValue]);
+        NSMutableArray *hits = [NSMutableArray array];
+        if (!query.length) return @{@"hits" : @[], @"offset" : @(offset), @"limit" : @(limit)};
+        NSString *match = ftsMatchQuery(query);
+        {
+            std::string sql = "SELECT r.json FROM recordings r WHERE r.id IN (SELECT id FROM search WHERE search MATCH ?) "
+                              "AND (?='' OR r.project=?) AND (?=0 OR r.favorite=1) ORDER BY r.created DESC,r.id LIMIT ? OFFSET ?";
+            Statement q(c.db, sql.c_str());
+            q.bind(1, match);
+            q.bind(2, project);
+            q.bind(3, project);
+            sqlite3_bind_int(q.stmt, 4, favorites);
+            sqlite3_bind_int(q.stmt, 5, limit);
+            sqlite3_bind_int(q.stmt, 6, offset);
+            while (q.next() && hits.count < (NSUInteger)limit) {
+                auto data = [q.text(0) dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *r = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSString *excerpt = string(r[@"notes"]);
+                if (excerpt.length > 160) excerpt = [[excerpt substringToIndex:160] stringByAppendingString:@"…"];
+                [hits addObject:@{
+                    @"kind" : @"recording",
+                    @"recordingId" : string(r[@"id"]),
+                    @"title" : string(r[@"title"]),
+                    @"excerpt" : excerpt,
+                    @"projectName" : string(r[@"projectName"]),
+                    @"createdUTC" : string(r[@"createdUTC"])
+                }];
+            }
+        }
+        {
+            std::string sql =
+                "SELECT DISTINCT i.json,l.recording_id FROM images i "
+                "JOIN image_links l ON l.image_id=i.id "
+                "JOIN recordings r ON r.id=l.recording_id "
+                "WHERE i.id IN (SELECT id FROM image_search WHERE image_search MATCH ?) "
+                "AND (?='' OR r.project=?) AND (?=0 OR r.favorite=1) "
+                "ORDER BY i.created_at DESC,i.id LIMIT ? OFFSET ?";
+            Statement q(c.db, sql.c_str());
+            q.bind(1, match);
+            q.bind(2, project);
+            q.bind(3, project);
+            sqlite3_bind_int(q.stmt, 4, favorites);
+            sqlite3_bind_int(q.stmt, 5, limit);
+            sqlite3_bind_int(q.stmt, 6, offset);
+            while (q.next() && hits.count < (NSUInteger)limit * 2) {
+                auto data = [q.text(0) dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *image = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSString *excerpt = string(image[@"caption"]);
+                if (!excerpt.length) excerpt = string(image[@"notes"]);
+                if (excerpt.length > 160) excerpt = [[excerpt substringToIndex:160] stringByAppendingString:@"…"];
+                [hits addObject:@{
+                    @"kind" : @"visual",
+                    @"recordingId" : q.text(1),
+                    @"visualId" : string(image[@"id"]),
+                    @"visualLabel" : string(image[@"title"]),
+                    @"title" : string(image[@"title"]),
+                    @"excerpt" : excerpt
+                }];
+            }
+        }
+        return @{@"hits" : hits, @"offset" : @(offset), @"limit" : @(limit)};
+    }
     if ([op isEqual:@"createJob"]) {
         NSString *operation = string(a[@"jobOperation"]);
         require([@[ @"archiveLossless", @"exportWave", @"exportAAC" ] containsObject:operation],
@@ -581,18 +684,8 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
         q.bind(2, project);
         sqlite3_bind_int(q.stmt, 3, [a[@"favorites"] boolValue]);
         int n = 4;
-        if (query.length) {
-            NSMutableArray *terms = [NSMutableArray array];
-            for (NSString *term in
-                 [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
-                if (term.length)
-                    [terms
-                        addObject:[NSString
-                                      stringWithFormat:@"\"%@\"",
-                                                       [term stringByReplacingOccurrencesOfString:@"\""
-                                                                                       withString:@"\"\""]]];
-            q.bind(n++, [terms componentsJoinedByString:@" AND "]);
-        }
+        if (query.length)
+            q.bind(n++, ftsMatchQuery(query));
         sqlite3_bind_int(q.stmt, n++, std::clamp(a[@"limit"] ? [a[@"limit"] intValue] : 200, 1, 500));
         sqlite3_bind_int(q.stmt, n, std::max(0, [a[@"offset"] intValue]));
         NSMutableArray *rows = [NSMutableArray array];

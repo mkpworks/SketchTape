@@ -3,6 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 component="${1:?Pass the compiled AU component bundle path}"
 
+# Workspace web assets are copied by CMake before this script runs. Re-copy if missing.
+web_src="$(pwd)/library/Web"
+web_dst="$component/Contents/Resources/Web"
+if [[ -d "$web_src" ]]; then
+  mkdir -p "$component/Contents/Resources"
+  rm -rf "$web_dst"
+  cp -R "$web_src" "$web_dst"
+fi
+
 # Sign the finished bundle before the installer verifies and atomically swaps it.
 codesign --force --sign - --timestamp=none "$component"
 ./scripts/install-local.sh "$component"

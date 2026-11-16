@@ -48,6 +48,7 @@ Tape::Tape()
                         .getChildFile("Sketch Tape")
                         .getFullPathName()
                         .toStdString();
+    LicenseManager::shared().reload();
 }
 Tape::~Tape() {
     {
@@ -110,6 +111,17 @@ void Tape::newRecording() {
     std::lock_guard lock(controls);
     recorder.stop();
     toggleCapture();
+}
+void Tape::panic() {
+    std::lock_guard lock(controls);
+    const bool open = recorder.busy();
+    const auto head = open && recorder.elapsed() > 0 ? recorder.elapsed() - 1 : sketch::Frame{-1};
+    recorder.finish();
+    if (!open)
+        return;
+    preview.stop();
+    if (head >= 0)
+        preview.position = head;
 }
 void Tape::trashRecording(const sketch::Path &path) {
     std::lock_guard lock(controls);

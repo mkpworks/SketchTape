@@ -37,11 +37,12 @@ class InputMeter final : public juce::Component, private juce::Timer {
             }
     }
 };
-enum class TransportKey { first, back, play, pause, stop, record, forward, last };
+enum class TransportKey { first, back, play, pause, stop, record, forward, last, siren };
 class TransportButton final : public juce::TextButton {
     TransportKey key;
     sketch::RecordIndicator indicator = sketch::RecordIndicator::idle;
     bool flashOn = false;
+    juce::Colour actionColour{sketch::ui::ink};
 
   public:
     TransportButton(TransportKey k, const char *name) : TextButton(name), key(k) {
@@ -54,6 +55,11 @@ class TransportButton final : public juce::TextButton {
         flashOn = phase;
         repaint();
     }
+    void setActionColour(juce::Colour colour) {
+        if (actionColour == colour) return;
+        actionColour = colour;
+        repaint();
+    }
     void paintButton(juce::Graphics &g, bool hover, bool down) override {
         auto r = getLocalBounds().toFloat().reduced(1);
         g.setColour(getToggleState() ? (key == TransportKey::record ? juce::Colour(0xff71333b)
@@ -63,6 +69,10 @@ class TransportButton final : public juce::TextButton {
         if (hasKeyboardFocus(true)) {
             g.setColour(sketch::ui::mint);
             g.drawRoundedRectangle(r, sketch::ui::radius, 1.5f);
+        }
+        if (key == TransportKey::record) {
+            paintRecord(g);
+            return;
         }
         g.setColour(!isEnabled()       ? juce::Colour(0xff687375)
                     : getToggleState() ? juce::Colour(0xffa5e6bf)
@@ -77,14 +87,6 @@ class TransportButton final : public juce::TextButton {
         };
         switch (key) {
         case TransportKey::record:
-            g.setColour(sketch::ui::red);
-            if (indicator == sketch::RecordIndicator::recording ||
-                (indicator == sketch::RecordIndicator::waiting && flashOn))
-                g.fillEllipse(-8, -8, 16, 16);
-            else
-                g.drawEllipse(-8, -8, 16, 16, 1.5f);
-            if (getToggleState())
-                g.drawEllipse(-11, -11, 22, 22, 1.5f);
             break;
         case TransportKey::play:
             triangle(0, true);
@@ -112,7 +114,43 @@ class TransportButton final : public juce::TextButton {
             triangle(-4, true);
             triangle(4, true);
             break;
+        case TransportKey::siren: {
+            g.setColour(sketch::ui::red);
+            g.fillRoundedRectangle(-6.5f, 2.6f, 13.f, 4.2f, 1.f);
+            juce::Path dome;
+            dome.startNewSubPath(-6.f, 3.f);
+            dome.quadraticTo(-6.f, -7.2f, 0.f, -7.2f);
+            dome.quadraticTo(6.f, -7.2f, 6.f, 3.f);
+            dome.closeSubPath();
+            g.fillPath(dome);
+            g.setColour(juce::Colour(0xffffe4e6));
+            g.fillEllipse(-1.7f, -3.4f, 3.4f, 2.5f);
+            g.setColour(sketch::ui::red);
+            g.drawLine(-8.2f, -1.2f, -6.3f, 1.1f, 1.3f);
+            g.drawLine(6.3f, 1.1f, 8.2f, -1.2f, 1.3f);
+            break;
         }
+        }
+    }
+
+  private:
+    void paintRecord(juce::Graphics &g) const {
+        auto bounds = getLocalBounds().toFloat().reduced(8, 0);
+        const float cy = bounds.getCentreY();
+        juce::Rectangle<float> circle(bounds.getX(), cy - 8.f, 16.f, 16.f);
+        g.setColour(sketch::ui::red);
+        if (indicator == sketch::RecordIndicator::recording ||
+            (indicator == sketch::RecordIndicator::waiting && flashOn))
+            g.fillEllipse(circle);
+        else
+            g.drawEllipse(circle, 1.5f);
+        if (getToggleState())
+            g.drawEllipse(circle.expanded(3.f), 1.5f);
+        g.setColour(actionColour);
+        g.setFont(juce::FontOptions(14.f, juce::Font::bold));
+        g.drawFittedText(getButtonText(), juce::roundToInt(circle.getRight() + 6.f), juce::roundToInt(bounds.getY()),
+                         juce::roundToInt(bounds.getRight() - circle.getRight() - 6.f), juce::roundToInt(bounds.getHeight()),
+                         juce::Justification::centredLeft, 1);
     }
 };
 } // namespace

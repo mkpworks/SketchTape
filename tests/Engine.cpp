@@ -177,7 +177,6 @@ void capture() {
     require(measure.frame == 1000 && measure.approximateNumber == 2, "measure snaps within the cycle pass");
     Preview player;
     player.loop = false;
-    player.gain = 1;
     player.play(p, info, {1000, 2000});
     std::vector<float> heard;
     for (int i = 0; i < 200 && player.playing; ++i) {

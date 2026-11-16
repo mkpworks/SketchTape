@@ -23,7 +23,7 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         let menu = NSMenu()
         let appItem = NSMenuItem(); menu.addItem(appItem)
         let appMenu = NSMenu(); appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "Quit Sketch Tape Library", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit SketchTape Library", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let editItem = NSMenuItem(); menu.addItem(editItem); let editMenu = NSMenu(title: "Edit"); editItem.submenu = editMenu
         for (name, selector, key) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             let item = editMenu.addItem(withTitle: name, action: name == "Paste" ? #selector(pasteFromMenu(_:)) : Selector(selector), keyEquivalent: key)
@@ -38,7 +38,7 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         web = imageWeb
         web.navigationDelegate = self
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 780), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Sketch Tape Library"; window.minSize = NSSize(width: 880, height: 600)
+        window.title = "SketchTape Library"; window.minSize = NSSize(width: 880, height: 600)
         window.delegate = self
         window.contentView = web; window.center(); window.makeKeyAndOrderFront(nil)
         web.loadFileURL(webRoot.appendingPathComponent("index.html"), allowingReadAccessTo: webRoot)

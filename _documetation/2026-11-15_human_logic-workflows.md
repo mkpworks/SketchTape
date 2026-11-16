@@ -61,7 +61,7 @@ Edits change the selected frame range on the processor (`Tape::range`). They do 
 
 ## Marker shortcuts
 
-**UI.** **MARK NOW** calls `Editor::markNow()` → `Tape::addMarker()` → `createMarker()` in `src/MarkerEdits.mm`. The position is the last accepted audio frame while capture is engaged. In review, an explicit preview cursor wins. A second mark on the exact same frame is suppressed. Right-click a flag, or use the **Markers** menu, to rename, delete, move, annotate, or recolor. **Undo** and **Redo** persist in the tape and survive reopening. **Previous**, **Next**, and **Preview Mark** cue markers. **Preview Mark** selects the finished cycle pass around that point, or about four seconds on each side.
+**UI.** **MARK NOW** calls `Editor::markNow()` → `Tape::addMarker()` → `createMarker()` in `src/MarkerEdits.mm`. The position is the last accepted audio frame while capture is engaged. In review, an explicit preview cursor wins. A second mark on the exact same frame is suppressed. Right-click a flag, or use the **Markers** menu, to rename, delete, move, annotate, or recolor. **Undo** and **Redo** persist in the tape and survive reopening. **Previous** and **Next** cue markers.
 
 Undo history keeps the last 512 commands. `createMarker` writes the mark as resolved (`state` 0) at that frame.
 

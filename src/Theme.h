@@ -1,7 +1,7 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 namespace sketch::ui {
-inline const juce::Colour background{0xff141a1f}, panel{0xff253139}, control{0xff34444e},
+inline const juce::Colour background{0xff141a1f}, panel{0xff253139}, leader{0xff1a140f}, control{0xff34444e},
     hover{0xff435965}, border{0xff4b5560}, ink{0xffedf0f3}, muted{0xffa8b2bd},
     mint{0xff9ad5bc}, amber{0xfff5c77f}, blue{0xff70d8ff}, red{0xffff6268};
 inline constexpr int margin = 16, gap = 8, height = 32;

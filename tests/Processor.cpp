@@ -98,7 +98,21 @@ int main(int argc, char **argv) {
                         if (button->getTitle() == "Delete recording") trash = button;
                     }
                 }
-                check(record && record->isVisible() && record->getTooltip() == "Disarm", "record button disarms Follow Transport");
+                TextButton *panic = nullptr, *settings = nullptr;
+                for (auto *child : ui->getChildren())
+                    if (auto *button = dynamic_cast<TextButton *>(child)) {
+                        if (button->getTitle() == "Panic") panic = button;
+                        if (button->getButtonText() == "Settings") settings = button;
+                    }
+                check(panic && panic->isVisible() &&
+                          panic->getTooltip() == String::fromUTF8("Panic — Stop & Reset"),
+                      "panic button is available");
+                check(settings && panic->getRight() <= settings->getX() &&
+                          std::abs(panic->getBounds().getCentreY() - settings->getBounds().getCentreY()) <= 1,
+                      "panic sits immediately left of settings");
+                check(record && record->isVisible() && record->getTooltip() == "Disarm" &&
+                          record->getButtonText() == "DISARM",
+                      "record button disarms Follow Transport");
                 check(play && !play->isVisible() && !play->isEnabled(), "playback transport hides while armed");
                 check(trash && !trash->isVisible(), "trash is hidden while armed");
                 if (argc == 2) {
@@ -106,7 +120,8 @@ int main(int argc, char **argv) {
                     PNGImageFormat().writeImageToStream(ui->createComponentSnapshot(ui->getLocalBounds()), out);
                 }
                 record->onClick();
-                check(record->isVisible() && record->getTooltip() == "Arm" && !tape.recordingEngaged(),
+                check(record->isVisible() && record->getTooltip() == "Arm" && record->getButtonText() == "ARM" &&
+                          !tape.recordingEngaged(),
                       "record stays visible and offers Arm when disarmed");
                 check(play->isVisible() && trash->isVisible() && trash->isEnabled(),
                       "disarming automatically shows playback and deletion");
@@ -133,6 +148,25 @@ int main(int argc, char **argv) {
                 close(lease);
                 check(!tape.recorder.busy() && inspect(following).frames == 128, "deleting a paused tape finalizes its writer");
             }
+            tape.settings.follow = false;
+            host.p.setIsPlaying(true);
+            tape.toggleRecording();
+            tape.processBlock(samples, events);
+            const auto panicked = tape.selected;
+            check(tape.recorder.busy() && tape.recorder.elapsed() == 64, "panic setup is recording");
+            tape.panic();
+            tape.processBlock(samples, events);
+            check(!tape.recorder.busy() && !tape.recordingEngaged() && tape.recorder.status() == Status::stopped,
+                  "panic stops recording and returns to idle");
+            check(tape.selected == panicked && inspect(panicked).frames == 64,
+                  "panic saves audio already recorded");
+            check(host.p.getIsPlaying(), "panic leaves Logic transport playing");
+            tape.settings.follow = true;
+            tape.toggleRecording();
+            check(tape.recorder.busy(), "follow can arm after panic");
+            tape.panic();
+            tape.processBlock(samples, events);
+            check(!tape.recorder.busy() && host.p.getIsPlaying(), "panic cancels armed follow without stopping Logic");
             tape.releaseResources();
             tape.setPlayHead(nullptr);
         }
@@ -471,13 +505,15 @@ int main(int argc, char **argv) {
                       a.range.first == initialRange.first && a.range.end == initialRange.end,
                   "overview pan cues the centre and preserves the audio selection");
             playButton->onClick();
-            check(a.preview.playing && a.playhead() == pannedHead && viewport() == panned,
-                  "play starts at the overview centre outside the audio selection");
+            check(a.preview.playing && a.preview.loop && a.playhead() == initialRange.first &&
+                      a.range.first == initialRange.first && a.range.end == initialRange.end,
+                  "loop playback outside the selection starts at the beginning of the loop");
             stopButton->onClick();
-            gesture(float(panned.getX() + 2), float(panned.getX() + 62));
+            const auto beforeGrip = viewport();
+            gesture(float(beforeGrip.getX() + 2), float(beforeGrip.getX() + 62));
             const auto leftResized = viewport();
-            check(std::abs(leftResized.getX() - panned.getX() - 60) <= 2 &&
-                      std::abs(leftResized.getRight() - panned.getRight()) <= 2,
+            check(std::abs(leftResized.getX() - beforeGrip.getX() - 60) <= 2 &&
+                      std::abs(leftResized.getRight() - beforeGrip.getRight()) <= 2,
                   "left grip resizes with right edge anchored");
             gesture(float(leftResized.getRight() - 2), float(leftResized.getRight() - 62));
             const auto rightResized = viewport();
@@ -490,9 +526,17 @@ int main(int argc, char **argv) {
                   "crossing grips clamps to usable minimum width");
             gesture(float(minimumView.getCentreX()), -1000.f);
             check(viewport().getX() == 0, "pan clamps at tape start");
+            check(a.playhead() == 0, "first sample can sit under the centred playhead");
+            const auto atStartImage = wave->createComponentSnapshot(wave->getLocalBounds());
+            check(atStartImage.getPixelAt(8, 50) == sketch::ui::leader,
+                  "left leader is empty darkened tape");
             const auto atStart = viewport();
             gesture(float(atStart.getCentreX()), float(wave->getWidth() + 1000));
             check(std::abs(viewport().getRight() - wave->getWidth()) <= 1, "pan clamps at tape end");
+            check(a.playhead() == info.frames, "end of the recording can sit under the centred playhead");
+            const auto atEndImage = wave->createComponentSnapshot(wave->getLocalBounds());
+            check(atEndImage.getPixelAt(wave->getWidth() - 8, 50) == sketch::ui::leader,
+                  "right leader is empty darkened tape");
             a.preview.play(path, info, marked.range, cycle + 123);
             const auto playingHead = a.playhead();
             const auto atEnd = viewport();
@@ -644,7 +688,6 @@ int main(int argc, char **argv) {
         check(b.recorder.folder() != a.recorder.folder(), "independent active files");
         a.setPlayHead(&clock);
         a.preview.loop = false;
-        a.preview.gain = 1;
         a.preview.play(path, info, marked.range);
         float peak = 0;
         for (int j = 0; j < 100 && a.preview.playing; ++j) {

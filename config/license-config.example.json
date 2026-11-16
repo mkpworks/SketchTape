@@ -1,0 +1,8 @@
+{
+  "gumroadProductId": "",
+  "freeProductUrl": "",
+  "proProductUrl": "",
+  "verifyEndpoint": "https://api.gumroad.com/v2/licenses/verify",
+  "supportUrl": "",
+  "updateManifestUrl": ""
+}

@@ -21,7 +21,6 @@ class Preview {
     std::thread reader;
 
   public:
-    std::atomic<float> gain{0.4f};
     std::atomic<Frame> position{-1};
     std::atomic<bool> playing{false}, paused{false}, loop{true}, readFailed{false};
     ~Preview() {
@@ -113,10 +112,9 @@ class Preview {
                 return;
             Frame pos = b.range.first + startOfNext(b.start, b.range, offset);
             int n = int(std::min<Frame>(std::min(count - i, 1024 - offset), b.range.end - pos));
-            float g = gain;
             for (int c = 0; c < channels; ++c)
                 for (int j = 0; j < n; ++j)
-                    out[c][i + j] += g * b.audio[(offset + j) * b.channels + std::min(c, b.channels - 1)];
+                    out[c][i + j] += b.audio[(offset + j) * b.channels + std::min(c, b.channels - 1)];
             i += n;
             offset += n;
             pos += n;

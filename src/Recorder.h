@@ -92,6 +92,8 @@ class Recorder {
     // Control methods are serialized by the owner. stop() drains without needing another render.
     bool start(Settings);
     void stop();
+    // Close the open take, keep audio already accepted, and return to idle.
+    void finish();
     void setPaused(bool value);
     bool isPaused() const { return suspended.load(); }
     void interrupt(); // render-safe discontinuity

@@ -1,6 +1,9 @@
 #pragma once
-#include "Preview.h"
+#include "Brand.h"
+#include "Features.h"
+#include "License.h"
 #include "MarkerEdits.h"
+#include "Preview.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 class Tape final : public juce::AudioProcessor {
@@ -23,10 +26,12 @@ class Tape final : public juce::AudioProcessor {
     void toggleCapture();
     void toggleRecording();
     void newRecording();
+    void panic();
     void trashRecording(const sketch::Path &);
     bool recordingEngaged() const { return recorder.busy() && !recorder.isPaused(); }
     std::optional<sketch::Frame> addMarker();
     bool editHistory(bool redo);
+    // Kept only so older project state that stored videoMode still loads.
     juce::String videoMode = "desktop", desktopMode = "region", cameraDevice;
     juce::int64 captureDisplay = 0;
     void setMarkerMidiDevice(juce::String id);
@@ -43,7 +48,7 @@ class Tape final : public juce::AudioProcessor {
         return std::max<sketch::Frame>(0, range.first);
     }
     const juce::String getName() const override {
-        return "Sketch Tape";
+        return sketch::brand::productName;
     }
     bool acceptsMidi() const override {
         return false;

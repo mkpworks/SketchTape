@@ -1,14 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source_app="$PWD/build/Sketch Tape Library.app"
-destination="${1:-$HOME/Applications}/Sketch Tape Library.app"
-[[ -d "$source_app" ]] || { echo 'Build first with ./scripts/build.sh' >&2; exit 1; }
-if [[ -e "$destination" ]]; then
-  echo "Destination already exists: $destination. Quit Library and move the previous app aside before installing." >&2
+src="${1:-build/SketchTape Library.app}"
+dest_dir="${2:-$HOME/Applications}"
+dest="$dest_dir/SketchTape Library.app"
+legacy="$dest_dir/Sketch Tape Library.app"
+[[ -d "$src" ]] || { echo "Missing $src" >&2; exit 1; }
+mkdir -p "$dest_dir"
+if [[ -e "$dest" ]]; then
+  echo "Refuse to overwrite existing $dest" >&2
   exit 1
 fi
-mkdir -p "$(dirname "$destination")"
-/usr/bin/ditto "$source_app" "$destination"
-/usr/bin/codesign --verify --deep --strict "$destination"
-echo "Installed $destination. Open it once to register the Open Library URL."
+ditto "$src" "$dest"
+codesign --force --sign - --timestamp=none "$dest"
+if [[ -e "$legacy" ]]; then
+  echo "A legacy Sketch Tape Library.app is still at $legacy. Open SketchTape Library.app once to register sketchtape-library://."
+fi
+echo "Installed $dest. Open it once to register sketchtape-library://."

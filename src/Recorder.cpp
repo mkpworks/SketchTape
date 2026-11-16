@@ -96,6 +96,15 @@ void Recorder::stop() {
     if (worker.joinable())
         worker.join();
 }
+void Recorder::finish() {
+    stop();
+    suspended = false;
+    {
+        std::lock_guard lock(errorMutex);
+        failure.clear();
+    }
+    state = Status::stopped;
+}
 void Recorder::setPaused(bool value) {
     suspended = value;
     gap = true;

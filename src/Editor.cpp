@@ -24,6 +24,19 @@ String originLabel(double seconds) {
     auto text = clockTime(ms, 1000).paddedLeft('0', 8);
     return ms % 1000 ? text + "." + String(ms % 1000).paddedLeft('0', 3) : text;
 }
+String gigabytes(uint64_t bytes) {
+    auto text = String(double(bytes) / double(uint64_t(1) << 30), 4);
+    return text.trimCharactersAtEnd("0").trimCharactersAtEnd(".");
+}
+void fitLabel(Label &label, bool bold, bool mono = false) {
+    label.setMinimumHorizontalScale(1.f);
+    const float size = sketch::ui::scaledText(float(label.getHeight()), bold ? 0.62f : 0.58f);
+    label.setFont(mono ? FontOptions(Font::getDefaultMonospacedFontName(), size, Font::bold)
+                       : FontOptions(size, bold ? Font::bold : Font::plain));
+}
+void fitField(TextEditor &editor) {
+    editor.applyFontToAllText(Font(FontOptions(sketch::ui::scaledText(float(editor.getHeight()), 0.55f))));
+}
 String timelineTime(Frame position, double rate, int digits = 1) {
     if (rate <= 0)
         return {};
@@ -62,29 +75,37 @@ struct MarkButton : TextButton {
         setTitle("Mark passage");
         setTooltip("Mark the current playhead position");
     }
+    void resized() override { repaint(); }
     void paintButton(Graphics &g, bool hover, bool pressed) override {
         auto bounds = getLocalBounds().toFloat();
         g.setColour((isEnabled() ? amber : amber.withAlpha(.6f))
                         .withMultipliedBrightness(pressed ? .86f
                                                   : hover ? 1.08f
                                                           : 1.f));
-        g.fillRoundedRectangle(bounds, 5);
-        g.setFont(FontOptions(24, Font::bold));
+        g.fillRoundedRectangle(bounds, bounds.getHeight() * 0.12f);
+        g.setFont(FontOptions(bounds.getHeight() * 0.55f, Font::bold));
         const int textWidth = GlyphArrangement::getStringWidthInt(g.getCurrentFont(), "Mark");
-        const int flagWidth = 24, gap = 8;
-        int left = std::max(8, (getWidth() - flagWidth - gap - textWidth) / 2);
+        const float flagW = bounds.getHeight() * 0.5f;
+        const float gap = bounds.getHeight() * 0.16f;
+        const float pole = std::max(1.f, bounds.getHeight() * 0.045f);
+        const float flagH = bounds.getHeight() * 0.52f;
+        int left = std::max(int(bounds.getHeight() * 0.16f),
+                            int((getWidth() - flagW - gap - float(textWidth)) / 2.f));
         int mid = getHeight() / 2;
         g.setColour(background);
-        g.fillRect(left, mid - 12, 2, 25);
+        g.fillRect(float(left), float(mid) - flagH * 0.5f, pole, flagH);
         juce::Path flag;
-        flag.startNewSubPath(left + 2, mid - 12);
-        flag.lineTo(left + 22, mid - 12);
-        flag.lineTo(left + 16, mid - 5);
-        flag.lineTo(left + 22, mid + 1);
-        flag.lineTo(left + 2, mid + 1);
+        const float x0 = float(left) + pole;
+        const float top = float(mid) - flagH * 0.5f;
+        flag.startNewSubPath(x0, top);
+        flag.lineTo(x0 + flagW * 0.85f, top);
+        flag.lineTo(x0 + flagW * 0.58f, top + flagH * 0.42f);
+        flag.lineTo(x0 + flagW * 0.85f, top + flagH * 0.72f);
+        flag.lineTo(x0, top + flagH * 0.72f);
         flag.closeSubPath();
         g.fillPath(flag);
-        g.drawText("Mark", left + flagWidth + gap, mid - 17, textWidth + 4, 34, Justification::centredLeft);
+        g.drawText("Mark", left + int(flagW + gap), int(top), textWidth + int(gap), int(flagH),
+                   Justification::centredLeft);
     }
 };
 class WaveDragSurface final : public Component, public SettableTooltipClient {
@@ -97,6 +118,7 @@ class WaveDragSurface final : public Component, public SettableTooltipClient {
     WaveDragSurface() {
         setTitle("Drag selected waveform into project");
     }
+    void resized() override { repaint(); }
     void resetDrag() { sent = false; wanted = false; }
     void releasePending() { wanted = false; }
     bool pendingDrag() const { return wanted && !sent; }
@@ -123,13 +145,14 @@ class WaveDragSurface final : public Component, public SettableTooltipClient {
         g.setColour(hue.withAlpha(.26f));
         g.fillAll();
         g.setColour(hue);
-        g.drawRect(getLocalBounds(), 2);
-        if (getWidth() > 160) {
-            auto badge = getLocalBounds().withSizeKeepingCentre(std::min(218, getWidth() - 8), 28);
+        g.drawRect(getLocalBounds(), std::max(1, roundToInt(getHeight() * 0.01f)));
+        if (getWidth() > getHeight() * 0.8f) {
+            auto badge = getLocalBounds().withSizeKeepingCentre(roundToInt(std::min(getWidth() * 0.42f, getWidth() - getWidth() * 0.04f)),
+                                                                roundToInt(getHeight() * 0.14f));
             g.setColour(background.withAlpha(.94f));
-            g.fillRoundedRectangle(badge.toFloat(), 5);
+            g.fillRoundedRectangle(badge.toFloat(), badge.getHeight() * 0.18f);
             g.setColour(hue);
-            g.setFont(FontOptions(14, Font::bold));
+            g.setFont(FontOptions(badge.getHeight() * 0.5f, Font::bold));
             g.drawFittedText(available ? "Drag waveform into project" : "Preparing selection...", badge,
                              Justification::centred, 1);
         }
@@ -191,13 +214,17 @@ class Wave : public Component, public TooltipClient, private Timer {
     std::function<void(const Marker &, Point<int>)> markerMenu;
     bool markerGesture = false;
     std::optional<Frame> overviewMarkerClick;
-    static constexpr int rulerHeight = 40;
-    static constexpr int overviewWaveHeight = 24, overviewRulerHeight = 18;
-    int overviewTop() const { return getHeight() - overviewWaveHeight - overviewRulerHeight; }
-    int panBandHeight() const { return std::clamp((overviewTop() - rulerHeight) / 4, 0, 14); }
+    int rulerHeight() const { return sketch::ui::waveRuler(getHeight()); }
+    int overviewWaveHeight() const { return sketch::ui::waveOverview(getHeight()); }
+    int overviewRulerHeight() const { return sketch::ui::waveOverviewRuler(getHeight()); }
+    int overviewTop() const { return getHeight() - overviewWaveHeight() - overviewRulerHeight(); }
+    int panBandHeight() const {
+        const int cap = std::max(1, roundToInt(getHeight() * 0.04f));
+        return std::clamp((overviewTop() - rulerHeight()) / 4, 0, cap);
+    }
     bool inPanBand(int y) const {
         const auto height = panBandHeight();
-        return (y >= rulerHeight && y < rulerHeight + height) ||
+        return (y >= rulerHeight() && y < rulerHeight() + height) ||
                (y >= overviewTop() - height && y < overviewTop());
     }
     struct Tick {
@@ -213,14 +240,16 @@ class Wave : public Component, public TooltipClient, private Timer {
     }
     Rectangle<int> markerBounds(const Marker &marker) const {
         const int left = int(x(marker.frame));
-        const auto font = Font(FontOptions(12.f, Font::bold));
-        int width = jlimit(20, 120, GlyphArrangement::getStringWidthInt(font, String(marker.name)) + 12);
+        const auto font = Font(FontOptions(rulerHeight() * 0.42f, Font::bold));
+        const int pad = std::max(2, roundToInt(rulerHeight() * 0.3f));
+        int width = jlimit(pad * 2, roundToInt(rulerHeight() * 4.f),
+                           GlyphArrangement::getStringWidthInt(font, String(marker.name)) + pad);
         for (const auto &next : visibleMarks) {
             int distance = int(x(next.frame)) - left;
             if (distance > 0)
                 width = std::min(width, std::max(16, distance - 2));
         }
-        return {left, rulerHeight, width, 22};
+        return {left, rulerHeight(), width, std::max(1, roundToInt(rulerHeight() * 0.55f))};
     }
     int markerAt(Point<int> point) const {
         int result = -1, distance = INT_MAX;
@@ -241,7 +270,7 @@ class Wave : public Component, public TooltipClient, private Timer {
         const Marker *result = nullptr;
         int nearest = 5;
         if (info.frames <= 0 || getWidth() <= 0 || point.y < overviewTop() ||
-            point.y >= overviewTop() + overviewWaveHeight)
+            point.y >= overviewTop() + overviewWaveHeight())
             return result;
         for (const auto &marker : overviewMarks) {
             if (marker.frame < 0 || marker.frame > info.frames)
@@ -274,12 +303,12 @@ class Wave : public Component, public TooltipClient, private Timer {
             return "Drag the middle to move the view. Drag either edge to resize it.";
         if (info.frames > 0 && inPanBand(mouse.y))
             return "Drag to move the zoomed waveform.";
-        if (mouse.y >= rulerHeight && mouse.y < overviewTop() && inLeader(float(mouse.x)) &&
+        if (mouse.y >= rulerHeight() && mouse.y < overviewTop() && inLeader(float(mouse.x)) &&
             !hitSelection({float(mouse.x), float(mouse.y)}).edge)
             return "Blank leader. Drag to slide the recording under the playhead.";
         std::lock_guard lock(tape.controls);
         auto position = frame(mouse.x);
-        if (mouse.y < rulerHeight)
+        if (mouse.y < rulerHeight())
             for (const auto &tick : ticks)
                 if (mouse.x >= int(x(tick.frame)) && mouse.x < int(x(tick.frame)) + 112)
                     position = tick.frame;
@@ -342,7 +371,7 @@ class Wave : public Component, public TooltipClient, private Timer {
                                ? MouseCursor::DraggingHandCursor : MouseCursor::LeftRightResizeCursor);
         else if (info.frames > 0 && markerAt(e.getPosition()) < 0 && inPanBand(e.y))
             setMouseCursor(MouseCursor::DraggingHandCursor);
-        else if (info.frames > 0 && e.y >= rulerHeight && e.y < overviewTop() && inLeader(e.position.x) &&
+        else if (info.frames > 0 && e.y >= rulerHeight() && e.y < overviewTop() && inLeader(e.position.x) &&
                  !hit.edge)
             setMouseCursor(MouseCursor::DraggingHandCursor);
         else if (!surface.isVisible() && hit.edge)
@@ -396,7 +425,7 @@ class Wave : public Component, public TooltipClient, private Timer {
             }
             for (size_t i = 0; i < positions.size(); ++i) {
                 auto f = positions[i];
-                if (!ticks.empty() && x(f) < x(ticks.back().frame) + 112)
+                if (!ticks.empty() && x(f) < x(ticks.back().frame) + getWidth() * 0.09f)
                     continue;
                 auto time = timelineTime(f, info.rate);
                 bool measure = measures[i].frame >= 0;
@@ -413,11 +442,13 @@ class Wave : public Component, public TooltipClient, private Timer {
         cachedView = view;
         repaint();
     }
+    void resized() override { refresh(); }
     void positionSurface() {
         int left = jlimit(0, getWidth(), int(std::floor(x(surface.range.first))));
         int right = jlimit(0, getWidth(), int(std::ceil(x(surface.range.end))));
-        surface.setBounds(left, rulerHeight, std::min(getWidth() - left, std::max(8, right - left)),
-                          std::max(0, overviewTop() - rulerHeight));
+        surface.setBounds(left, rulerHeight(),
+                          std::min(getWidth() - left, std::max(roundToInt(getWidth() * 0.01f), right - left)),
+                          std::max(0, overviewTop() - rulerHeight()));
     }
     void beginDragMode(sketch::Range r) {
         if (r.first >= view.end || r.end <= view.first) {
@@ -507,7 +538,7 @@ class Wave : public Component, public TooltipClient, private Timer {
         const double duration = info.frames / info.rate;
         const double spacing = overviewTickSpacing(duration);
         const int count = std::min(10, int(std::floor(duration / spacing + 1e-9)));
-        const Font font{FontOptions(11.f)};
+        const Font font{FontOptions(overviewRulerHeight() * 0.62f)};
         g.setFont(font);
         for (int tick = 1; tick <= count; ++tick) {
             const double seconds = spacing * tick;
@@ -515,10 +546,11 @@ class Wave : public Component, public TooltipClient, private Timer {
             const auto label = overviewTime(seconds);
             const int width = std::min(getWidth(), GlyphArrangement::getStringWidthInt(font, label) + 4);
             g.setColour(muted.withAlpha(.65f));
-            g.drawVerticalLine(x, float(top), float(top + 4));
+            const int stem = std::max(2, overviewRulerHeight() / 3);
+            g.drawVerticalLine(x, float(top), float(top + stem));
             g.setColour(muted);
-            g.drawText(label, jlimit(0, getWidth() - width, x - width / 2), top + 4,
-                       width, overviewRulerHeight - 4, Justification::centred);
+            g.drawText(label, jlimit(0, getWidth() - width, x - width / 2), top + stem,
+                       width, std::max(1, overviewRulerHeight() - stem), Justification::centred);
         }
     }
     void paint(Graphics &g) override {
@@ -528,7 +560,7 @@ class Wave : public Component, public TooltipClient, private Timer {
         if (info.frames > 0) {
             const auto height = panBandHeight();
             g.setColour(mint.withAlpha(.06f));
-            g.fillRect(0, rulerHeight, getWidth(), height);
+            g.fillRect(0, rulerHeight(), getWidth(), height);
             g.fillRect(0, h - height, getWidth(), height);
         }
         auto r = tape.range;
@@ -539,21 +571,25 @@ class Wave : public Component, public TooltipClient, private Timer {
             const float left = x(waveformRange.first);
             const float width = x(waveformRange.end) - left;
             g.addTransform(AffineTransform::scale(width / float(wave.size()), 1.f).translated(left, 0));
-            drawWave(g, wave, (h + rulerHeight) / 2, std::max(1, (h - rulerHeight) / 2 - 8), mint);
+            const int amp = std::max(1, (h - rulerHeight()) / 2);
+            drawWave(g, wave, (h + rulerHeight()) / 2, std::max(1, amp - amp / 8), mint);
         }
         g.setColour(Colour(0xff1b2529));
-        g.fillRect(0, 0, getWidth(), rulerHeight);
+        g.fillRect(0, 0, getWidth(), rulerHeight());
         paintLeader(g, h);
         for (const auto &tick : ticks) {
             int left = int(x(tick.frame));
-            if (left + 90 > getWidth())
+            if (left + getWidth() * 0.08f > getWidth())
                 continue;
             g.setColour(ink);
-            g.setFont(FontOptions(13.f, Font::bold));
-            g.drawText(tick.title, left + 5, tick.time.isEmpty() ? 10 : 1, 108, 19, Justification::left);
+            const int labelW = std::max(1, roundToInt(getWidth() * 0.09f));
+            const int labelX = left + std::max(1, rulerHeight() / 8);
+            g.setFont(FontOptions(rulerHeight() * 0.32f, Font::bold));
+            g.drawText(tick.title, labelX, tick.time.isEmpty() ? rulerHeight() / 4 : 1, labelW, rulerHeight() / 2,
+                       Justification::left);
             g.setColour(mint);
-            g.setFont(FontOptions(13.f, Font::bold));
-            g.drawText(tick.time, left + 5, 19, 108, 16, Justification::left);
+            g.setFont(FontOptions(rulerHeight() * 0.32f, Font::bold));
+            g.drawText(tick.time, labelX, rulerHeight() / 2, labelW, rulerHeight() / 2, Justification::left);
             g.setColour(ink.withAlpha(.12f));
             g.drawVerticalLine(left, 2, h);
         }
@@ -562,48 +598,56 @@ class Wave : public Component, public TooltipClient, private Timer {
             if (frame >= view.first && frame <= view.end) {
                 const auto sx = x(frame);
                 juce::Path diamond;
-                diamond.startNewSubPath(sx, 6);
-                diamond.lineTo(sx + 6, 12);
-                diamond.lineTo(sx, 18);
-                diamond.lineTo(sx - 6, 12);
+                const float d = rulerHeight() * 0.16f;
+                diamond.startNewSubPath(sx, d);
+                diamond.lineTo(sx + d, d * 2.f);
+                diamond.lineTo(sx, d * 3.f);
+                diamond.lineTo(sx - d, d * 2.f);
                 diamond.closeSubPath();
                 g.fillPath(diamond);
             }
         g.setColour(amber);
         if (r.end > r.first) {
-            g.drawVerticalLine(int(x(r.first)), rulerHeight, h);
-            g.drawVerticalLine(int(x(r.end)), rulerHeight, h);
+            g.drawVerticalLine(int(x(r.first)), rulerHeight(), h);
+            g.drawVerticalLine(int(x(r.end)), rulerHeight(), h);
         }
         for (auto it = visibleMarks.rbegin(); it != visibleMarks.rend(); ++it) {
             const auto bounds = markerBounds(*it);
             g.setColour(it->colour == "Mint" ? mint : it->colour == "Blue" ? blue :
                         it->colour == "Red" ? red : amber);
-            g.fillRect(bounds.getX(), rulerHeight, 2, 24);
-            g.fillRoundedRectangle(bounds.withHeight(18).toFloat(), 2.f);
+            g.fillRect(bounds.getX(), rulerHeight(), std::max(1, rulerHeight() / 16), bounds.getHeight());
+            g.fillRoundedRectangle(bounds.toFloat(), bounds.getHeight() * 0.15f);
             g.setColour(background);
-            g.setFont(FontOptions(12.f, Font::bold));
-            g.drawText(String(it->name), bounds.reduced(4, 0).withHeight(18), Justification::centredLeft, true);
+            g.setFont(FontOptions(bounds.getHeight() * 0.62f, Font::bold));
+            g.drawText(String(it->name), bounds.reduced(std::max(1, bounds.getHeight() / 6), 0),
+                       Justification::centredLeft, true);
         }
         g.setColour(background);
-        g.fillRect(0, h, getWidth(), overviewWaveHeight + overviewRulerHeight);
-        drawWave(g, overview, h + 12, 9, mint.withAlpha(.55f));
+        g.fillRect(0, h, getWidth(), overviewWaveHeight() + overviewRulerHeight());
+        const int overviewMid = h + overviewWaveHeight() / 2;
+        drawWave(g, overview, overviewMid, std::max(1, overviewWaveHeight() / 2 - std::max(1, overviewWaveHeight() / 8)),
+                 mint.withAlpha(.55f));
         if (info.frames) {
             const auto first = std::clamp<Frame>(view.first, 0, info.frames);
             const auto last = std::clamp<Frame>(view.end, first, info.frames);
             auto viewport = Rectangle<float>(float(first) * getWidth() / info.frames, float(h + 1),
-                                               float(last - first) * getWidth() / info.frames, 22);
+                                               float(last - first) * getWidth() / info.frames,
+                                               float(std::max(2, overviewWaveHeight() - 2)));
             g.setColour(blue.withAlpha(.24f));
             g.fillRect(viewport);
             g.setColour(blue);
             g.drawRect(viewport, 2.f);
-            if (viewport.getWidth() > 16) {
-                g.fillRect(viewport.getX() + 4, float(h + 7), 2.f, 10.f);
-                g.fillRect(viewport.getRight() - 6, float(h + 7), 2.f, 10.f);
+            if (viewport.getWidth() > viewport.getHeight()) {
+                const float grip = std::max(1.f, viewport.getHeight() * 0.12f);
+                g.fillRect(viewport.getX() + grip * 2.f, viewport.getY() + grip * 2.f, grip, viewport.getHeight() - grip * 4.f);
+                g.fillRect(viewport.getRight() - grip * 3.f, viewport.getY() + grip * 2.f, grip,
+                           viewport.getHeight() - grip * 4.f);
             }
         }
-        drawOverviewRuler(g, h + overviewWaveHeight);
+        drawOverviewRuler(g, h + overviewWaveHeight());
         if (!info.frames) {
             g.setColour(ink);
+            g.setFont(FontOptions(getHeight() * 0.06f, Font::bold));
             g.drawText("Waiting for audio", getLocalBounds(), Justification::centred);
         }
     }
@@ -615,28 +659,33 @@ class Wave : public Component, public TooltipClient, private Timer {
         g.setColour(blue);
         g.fillRect(left - 1.f, 0.f, 2.f, float(overviewTop()));
         juce::Path pointer;
-        pointer.addTriangle(left - 6, 0, left + 6, 0, left, 8);
+        const float tip = std::max(3.f, getHeight() * 0.018f);
+        pointer.addTriangle(left - tip, 0, left + tip, 0, left, tip * 1.3f);
         g.fillPath(pointer);
         if (info.frames > 0) {
             const float overviewX = float(head) * getWidth() / info.frames;
-            g.fillRect(overviewX - 1.f, float(overviewTop()), 2.f, float(overviewWaveHeight));
+            g.fillRect(overviewX - 1.f, float(overviewTop()), 2.f, float(overviewWaveHeight()));
             if (getWidth() > 0) {
                 g.setColour(amber);
                 for (const auto &marker : overviewMarks)
-                    if (marker.frame >= 0 && marker.frame <= info.frames)
-                        g.fillRect(std::max(0, overviewMarkerX(marker.frame) - 1), overviewTop() + 7, 2, 13);
+                    if (marker.frame >= 0 && marker.frame <= info.frames) {
+                        const int markH = std::max(2, overviewWaveHeight() / 2);
+                        const int markW = std::max(2, overviewWaveHeight() / 8);
+                        const int markY = overviewTop() + (overviewWaveHeight() - markH) / 2;
+                        g.fillRect(std::max(0, overviewMarkerX(marker.frame) - markW / 2), markY, markW, markH);
+                    }
             }
         }
     }
     // The highlighted selection is the drag source. Its edges still resize, and a quick
     // drag still redraws the range. Holding the interior, or pulling past it, prepares
-    // the same WAV as "Drag Audio into Project".
+    // a WAV that can be dropped into the project.
     struct SelectionHit {
         bool body = false, edge = false, outside = false;
     };
     SelectionHit hitSelection(Point<float> position) const {
         SelectionHit hit;
-        if (info.frames <= 0 || tape.range.end <= tape.range.first || position.y < rulerHeight ||
+        if (info.frames <= 0 || tape.range.end <= tape.range.first || position.y < rulerHeight() ||
             position.y >= overviewTop() || inPanBand(int(position.y)))
             return hit;
         const float left = x(tape.range.first), right = x(tape.range.end);
@@ -652,7 +701,7 @@ class Wave : public Component, public TooltipClient, private Timer {
             return true;
         if (gestureRange.end <= gestureRange.first)
             return false;
-        if (position.y < float(rulerHeight) || position.y >= float(overviewTop()))
+        if (position.y < float(rulerHeight()) || position.y >= float(overviewTop()))
             return true;
         const float lo = std::min(x(gestureRange.first), x(gestureRange.end));
         const float hi = std::max(x(gestureRange.first), x(gestureRange.end));
@@ -663,7 +712,7 @@ class Wave : public Component, public TooltipClient, private Timer {
     bool pullingSelectionOff(Point<float> position) const {
         const float dx = std::abs(position.x - gestureDown.x);
         const float dy = std::abs(position.y - gestureDown.y);
-        const bool outsideWave = position.y < float(rulerHeight) || position.y >= float(overviewTop()) ||
+        const bool outsideWave = position.y < float(rulerHeight()) || position.y >= float(overviewTop()) ||
                                  position.x < 0.f || position.y < 0.f || position.x >= float(getWidth()) ||
                                  position.y >= float(getHeight());
         return outsideWave && dy >= 18.f && dy > dx * 1.25f;
@@ -753,7 +802,7 @@ class Wave : public Component, public TooltipClient, private Timer {
             dragging = true;
             panningWave = e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && inPanBand(e.y);
             navigating = e.y >= overviewTop() || panningWave;
-            scrubbing = e.y < rulerHeight;
+            scrubbing = e.y < rulerHeight();
             gestureView = view;
             gestureDown = e.position;
             gestureDownMs = Time::getMillisecondCounter();
@@ -779,7 +828,7 @@ class Wave : public Component, public TooltipClient, private Timer {
                 mouseMove(e);
             }
             if (!surface.isVisible() && !navigating && !scrubbing && e.mods.isLeftButtonDown() &&
-                !e.mods.isPopupMenu() && e.y >= rulerHeight && e.y < overviewTop() &&
+                !e.mods.isPopupMenu() && e.y >= rulerHeight() && e.y < overviewTop() &&
                 inLeader(e.position.x) && !hitSelection(e.position).edge) {
                 panningWave = true;
                 navigating = true;
@@ -1009,7 +1058,24 @@ class Wave : public Component, public TooltipClient, private Timer {
 };
 class SettingsPage final : public Component {
   public:
-    void paint(Graphics &g) override { g.fillAll(background); }
+    class Content : public Component {
+      public:
+        void paint(Graphics &g) override { g.fillAll(background); }
+    };
+    Content content;
+    Viewport viewport;
+    SettingsPage() {
+        addAndMakeVisible(viewport);
+        viewport.setViewedComponent(&content, false);
+        viewport.setScrollBarsShown(true, false);
+        content.setOpaque(true);
+        viewport.getVerticalScrollBar().setColour(ScrollBar::thumbColourId, control);
+        viewport.getVerticalScrollBar().setColour(ScrollBar::backgroundColourId, background);
+    }
+    void resized() override {
+        viewport.setBounds(getLocalBounds());
+        repaint();
+    }
 };
 PropertiesFile::Options recordingPreferences() {
     PropertiesFile::Options options;
@@ -1027,19 +1093,21 @@ class TrashButton final : public TextButton {
         setTitle("Delete recording");
         setTooltip("Move recording to Trash");
     }
+    void resized() override { repaint(); }
     void paintButton(Graphics &g, bool over, bool down) override {
         getLookAndFeel().drawButtonBackground(g, *this, findColour(buttonColourId), over, down);
         const auto x = getWidth() / 2.f, y = getHeight() / 2.f;
+        const float s = getHeight() / 32.f;
         g.setColour(!isEnabled() ? muted.withAlpha(.45f) : over || down ? red : ink);
-        g.drawHorizontalLine(int(y - 5), x - 7, x + 7);
-        g.drawHorizontalLine(int(y - 7), x - 3, x + 3);
+        g.drawLine(x - 7.f * s, y - 5.f * s, x + 7.f * s, y - 5.f * s, std::max(1.f, s));
+        g.drawLine(x - 3.f * s, y - 7.f * s, x + 3.f * s, y - 7.f * s, std::max(1.f, s));
         juce::Path bin;
-        bin.startNewSubPath(x - 5.5f, y - 3);
-        bin.lineTo(x - 4.5f, y + 7);
-        bin.lineTo(x + 4.5f, y + 7);
-        bin.lineTo(x + 5.5f, y - 3);
-        g.strokePath(bin, PathStrokeType(1.3f));
-        g.drawVerticalLine(int(x), y - 2, y + 4);
+        bin.startNewSubPath(x - 5.5f * s, y - 3.f * s);
+        bin.lineTo(x - 4.5f * s, y + 7.f * s);
+        bin.lineTo(x + 4.5f * s, y + 7.f * s);
+        bin.lineTo(x + 5.5f * s, y - 3.f * s);
+        g.strokePath(bin, PathStrokeType(std::max(1.f, 1.3f * s)));
+        g.drawLine(x, y - 2.f * s, x, y + 4.f * s, std::max(1.f, s));
     }
 };
 
@@ -1058,7 +1126,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     String projectId;
     sketch::Path current;
     ToggleButton projectOnly{"Show only this project's files"};
-    TextButton projectButton{"Project..."}, libraryButton{"Open Library"}, imagesButton{"Images…"};
+    TextButton projectButton{"Project..."}, libraryButton{"Open Library"}, imagesButton{"Images"};
     TableListBox table{"Stored Recordings", this};
     TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Close"};
     Label heading, empty, error;
@@ -1073,8 +1141,9 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         const auto &item = rows[size_t(row)];
         const auto &text = column == 1 ? item.project : column == 2 ? item.track : column == 3 ? item.date : column == 6 ? item.title : column == 7 ? item.size : column == 8 ? item.format : column == 9 ? item.tags : item.duration;
         g.setColour(item.path == current ? mint : ink);
-        g.setFont(FontOptions(fontSize));
-        g.drawFittedText(text, 8, 0, width - 16, height, Justification::centredLeft, 1);
+        g.setFont(FontOptions(sketch::ui::scaledText(float(height), 0.55f)));
+        const int inset = std::max(1, roundToInt(float(width) * 0.04f));
+        g.drawFittedText(text, inset, 0, std::max(1, width - inset * 2), height, Justification::centredLeft, 1);
     }
     Component *refreshComponentForCell(int row, int column, bool, Component *existing) override {
         if (column != deleteColumn || !isPositiveAndBelow(row, getNumRows())) {
@@ -1197,20 +1266,18 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         addChildComponent(empty);
         addChildComponent(error);
         error.setColour(Label::textColourId, red);
-        error.setFont(FontOptions(fontSize));
         heading.setText("Stored Recordings", dontSendNotification);
-        heading.setFont(FontOptions(18.f, Font::bold));
         empty.setText("No stored recordings", dontSendNotification);
         empty.setJustificationType(Justification::centred);
         empty.setColour(Label::textColourId, muted);
         empty.setInterceptsMouseClicks(false, false);
-        table.setRowHeight(28);
+        table.setRowHeight(1);
         auto &header = table.getHeader();
         header.addColumn("Project", 1, 165);
         header.addColumn("Track", 2, 135);
         header.addColumn("Date", 3, 185);
         header.addColumn("Duration", 4, 90);
-        header.addColumn("Delete", deleteColumn, 55, 55, 55, TableHeaderComponent::visible);
+        header.addColumn("Delete", deleteColumn, 1, 1, -1, TableHeaderComponent::notResizableOrSortable);
         header.addColumn("Title", 6, 150);
         header.addColumn("Size", 7, 80);
         header.addColumn("Format / Archive", 8, 120);
@@ -1328,26 +1395,48 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         g.drawRect(getLocalBounds());
     }
     void resized() override {
-        auto area = getLocalBounds().reduced(12);
-        auto top = area.removeFromTop(32);
-        closeButton.setBounds(top.removeFromRight(72));
-        top.removeFromRight(8);
-        finder.setBounds(top.removeFromRight(126));
-        top.removeFromRight(8);
-        preferences.setBounds(top.removeFromRight(82));
-        heading.setBounds(top);
-        auto scope = area.removeFromTop(32);
-        libraryButton.setBounds(scope.removeFromRight(110));
-        scope.removeFromRight(8);
-        imagesButton.setBounds(scope.removeFromRight(85));
-        scope.removeFromRight(8);
-        projectButton.setBounds(scope.removeFromRight(90));
-        projectOnly.setBounds(scope);
-        area.removeFromTop(8);
+        const float gap = getWidth() * 0.012f;
+        const float rowH = getHeight() * 0.07f;
+        FlexBox column;
+        column.flexDirection = FlexBox::Direction::column;
+        column.alignItems = FlexBox::AlignItems::stretch;
+        FlexBox actions, scope;
+        actions.flexDirection = FlexBox::Direction::row;
+        actions.alignItems = FlexBox::AlignItems::stretch;
+        scope.flexDirection = FlexBox::Direction::row;
+        scope.alignItems = FlexBox::AlignItems::stretch;
+        actions.items.add(FlexItem(heading).withFlex(1.f));
+        actions.items.add(FlexItem(preferences).withFlex(0.7f).withMargin(FlexItem::Margin(0, gap, 0, gap)));
+        actions.items.add(FlexItem(finder).withFlex(1.1f).withMargin(FlexItem::Margin(0, gap, 0, 0)));
+        actions.items.add(FlexItem(closeButton).withFlex(0.6f));
+        scope.items.add(FlexItem(projectOnly).withFlex(1.f));
+        scope.items.add(FlexItem(projectButton).withFlex(0.7f).withMargin(FlexItem::Margin(0, gap, 0, gap)));
+        scope.items.add(FlexItem(imagesButton).withFlex(0.6f).withMargin(FlexItem::Margin(0, gap, 0, 0)));
+        scope.items.add(FlexItem(libraryButton).withFlex(0.9f));
+        auto band = [&](FlexBox &row) {
+            return FlexItem(0.f, 0.f, row).withFlex(0.f, 0.f, rowH).withMargin(FlexItem::Margin(0, 0, gap, 0));
+        };
+        column.items.add(band(actions));
+        column.items.add(band(scope));
         if (error.isVisible())
-            error.setBounds(area.removeFromBottom(28));
-        table.setBounds(area);
-        empty.setBounds(area.withTrimmedTop(table.getHeaderHeight()));
+            column.items.add(FlexItem(error).withFlex(0.f, 0.f, rowH * 0.7f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        column.items.add(FlexItem(table).withFlex(1.f));
+        const float pad = getWidth() * 0.02f;
+        column.performLayout(getLocalBounds().toFloat().reduced(pad));
+        const int headerH = std::max(1, roundToInt(getHeight() * 0.05f));
+        table.setHeaderHeight(headerH);
+        table.setRowHeight(std::max(1, roundToInt(getHeight() * 0.055f)));
+        empty.setBounds(table.getBounds().withTrimmedTop(headerH));
+        const int width = std::max(1, table.getWidth());
+        auto &header = table.getHeader();
+        struct Portion { int id; float share; };
+        for (auto portion : {Portion{1, 0.18f}, Portion{2, 0.15f}, Portion{3, 0.2f}, Portion{4, 0.1f},
+                             Portion{deleteColumn, 0.07f}, Portion{6, 0.14f}, Portion{7, 0.08f}, Portion{8, 0.08f}})
+            header.setColumnWidth(portion.id, std::max(1, roundToInt(float(width) * portion.share)));
+        fitLabel(heading, true);
+        fitLabel(empty, false);
+        fitLabel(error, false);
+        repaint();
     }
 };
 class Editor final : public AudioProcessorEditor, private Timer {
@@ -1358,7 +1447,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TextButton undo{"Undo"}, redo{"Redo"}, previousMark{"Previous"}, nextMark{"Next"};
     bool refreshEdits = true;
     TextButton folder{"Folder..."}, open{"Stored Recordings"}, save{"Save Selection"};
-    TextButton drag{"Drag Audio into Project"}, timecode{"Default start 01:00:00"};
+    TextButton timecode{"Default start 01:00:00"};
     TextButton freeRecord{"Free Record"}, newRecording{"New Recording"};
     TrashButton trash;
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
@@ -1384,67 +1473,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TooltipWindow tooltips{this};
     TextEditor label, session, maximumLength;
     Label title, state, time, track, detail, storageStatus;
-    TextButton storageSettings{"Storage..."};
-    struct StorageSheet final : public Component {
-        TextEditor warning, critical, reserve;
-        TextButton save{"Save"}, cancel{"Cancel"};
-        std::function<void(bool)> onDone;
-        StorageSheet() {
-            for (auto *field : {&warning, &critical, &reserve})
-                addAndMakeVisible(field);
-            addAndMakeVisible(save);
-            addAndMakeVisible(cancel);
-            warning.setTextToShowWhenEmpty("Low-space warning (GiB)", Colours::grey);
-            critical.setTextToShowWhenEmpty("Critical warning (GiB)", Colours::grey);
-            reserve.setTextToShowWhenEmpty("Hard reserve (GiB)", Colours::grey);
-            cancel.onClick = [this] {
-                if (onDone)
-                    onDone(false);
-            };
-            save.onClick = [this] {
-                if (onDone)
-                    onDone(true);
-            };
-        }
-        bool keyPressed(const KeyPress &key) override {
-            if (key.isKeyCode(KeyPress::escapeKey)) {
-                if (onDone)
-                    onDone(false);
-                return true;
-            }
-            if (key.isKeyCode(KeyPress::returnKey)) {
-                if (onDone)
-                    onDone(true);
-                return true;
-            }
-            return false;
-        }
-        void resized() override {
-            auto area = getLocalBounds().reduced(16);
-            area.removeFromTop(28); // title
-            area.removeFromTop(4);
-            warning.setBounds(area.removeFromTop(28));
-            area.removeFromTop(8);
-            critical.setBounds(area.removeFromTop(28));
-            area.removeFromTop(8);
-            reserve.setBounds(area.removeFromTop(28));
-            area.removeFromTop(16);
-            auto row = area.removeFromTop(32);
-            save.setBounds(row.removeFromLeft(90));
-            row.removeFromLeft(8);
-            cancel.setBounds(row.removeFromLeft(90));
-        }
-        void paint(Graphics &g) override {
-            g.fillAll(Colour(0xf0141c1d));
-            g.setColour(Colour(0xff435256));
-            g.drawRect(getLocalBounds(), 1);
-            g.setColour(Colours::white);
-            g.setFont(16.f);
-            g.drawText("Storage protection", getLocalBounds().removeFromTop(40).reduced(16, 10),
-                       Justification::centredLeft);
-        }
-    };
-    std::unique_ptr<StorageSheet> storageSheet;
+    Label storageTitle, storageHelp, storageLowCaption, storageCriticalCaption, storageReserveCaption,
+        storageUnavailable;
+    TextEditor storageLow, storageCritical, storageReserve;
     struct StorageView {
         std::mutex mutex;
         std::atomic<bool> running{false};
@@ -1495,6 +1526,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         markerMidi.setSelectedId(selectedId, dontSendNotification);
     }
     void seekTo(Frame target) {
+        cancelPlayRecovery();
         const Frame frames = wave.info.frames;
         if (frames <= 0)
             return;
@@ -1513,6 +1545,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
     // A point left by a click is not a selection. Playing must not pull this
     // destination back to that point when the preview loop is on.
     void returnToStart() {
+        cancelPlayRecovery();
         std::lock_guard lock(t.controls);
         const Frame frames = wave.info.frames;
         if (frames <= 0)
@@ -1533,22 +1566,93 @@ class Editor final : public AudioProcessorEditor, private Timer {
         wave.centreOnPlayhead();
         wave.refresh();
     }
-    void playFrom(Frame head, bool keepPause) {
-        if (!previewRatesMatch(t.getSampleRate(), wave.info.rate)) {
-            message = "Preview needs the project sample rate to match this recording.";
-            update();
+    bool measureTape() {
+        std::lock_guard lock(t.controls);
+        if (t.selected.empty())
+            return false;
+        try {
+            auto info = inspect(t.selected);
+            if (info.frames <= 0 || !(info.rate > 0.0))
+                return false;
+            wave.info = info;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    bool audition(Frame preferred) {
+        std::lock_guard lock(t.controls);
+        if (t.selected.empty())
+            return false;
+        if (wave.info.frames <= 0 || !(wave.info.rate > 0.0))
+            if (!measureTape())
+                return false;
+        if (!previewRatesMatch(t.getSampleRate(), wave.info.rate))
+            return false;
+        const auto cue = playTransportCue(preferred, wave.info.frames);
+        if (cue.range.end <= cue.range.first)
+            return false;
+        t.preview.play(t.selected, wave.info, cue.range, cue.start);
+        return t.preview.playing.load() && !t.preview.readFailed.load();
+    }
+    void cancelPlayRecovery() { playRecoveryStage = 0; }
+    // Play the sample under the playhead. If that frame is off the recording, or the
+    // transport does not start, measure the tape and try again from the beginning.
+    void startPlayheadPlayback(bool keepPause) {
+        const bool paused = keepPause && t.preview.paused.load() && t.preview.playing.load();
+        const Frame head = t.playhead();
+        bool started = audition(head);
+        if (!started) {
+            measureTape();
+            started = audition(head);
+        }
+        if (!started) {
+            measureTape();
+            started = audition(0);
+        }
+        if (started && paused)
+            t.preview.paused = true;
+        if (!started) {
+            cancelPlayRecovery();
+            if (t.selected.empty() || wave.info.frames <= 0)
+                message = "Nothing recorded to play yet";
+            else if (!previewRatesMatch(t.getSampleRate(), wave.info.rate))
+                message = "Preview needs the project sample rate to match this recording.";
+            else
+                message = "Playback didn't start";
+        } else {
+            playRecoveryStage = 1;
+            playRecoveryAt = Time::getMillisecondCounterHiRes();
+            if (message == "Playback didn't start" || message == "Nothing recorded to play yet")
+                message.clear();
+        }
+        update();
+        repaint();
+    }
+    void recoverPlayback() {
+        if (playRecoveryStage <= 0)
+            return;
+        if (t.recordingEngaged()) {
+            cancelPlayRecovery();
             return;
         }
-        const auto cue = playbackCue(head, selection(), wave.info.frames, t.preview.loop, wave.info.rate);
-        if (cue.range.end <= cue.range.first)
+        const double now = Time::getMillisecondCounterHiRes();
+        if (now - playRecoveryAt < 250.0)
             return;
-        const bool paused = keepPause && t.preview.paused.load();
-        t.preview.play(t.selected, wave.info, cue.range, cue.start);
-        if (paused)
-            t.preview.paused = true;
-        update();
+        const bool alive = t.preview.playing.load() && !t.preview.readFailed.load();
+        if (alive || playRecoveryStage >= 3) {
+            if (!alive && message.isEmpty())
+                message = "Playback didn't start";
+            cancelPlayRecovery();
+            return;
+        }
+        ++playRecoveryStage;
+        playRecoveryAt = now;
+        measureTape();
+        audition(0);
     }
     void cueTape(Frame target) {
+        cancelPlayRecovery();
         std::lock_guard lock(t.controls);
         const Frame frames = wave.info.frames;
         if (frames <= 0)
@@ -1735,6 +1839,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
     bool pending = false;
     bool exportingSave = false;
     int heldMarkerKey = 0;
+    int playRecoveryStage = 0;
+    double playRecoveryAt = 0;
     size_t page = 0;
     uint64_t seenMarkerRevision = 0;
     uintmax_t overviewMarkerBytes = 0;
@@ -1743,10 +1849,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
     template <class... T> void show(T &...controls) {
         (addAndMakeVisible(controls), ...);
     }
-    void invalidate() {
-        wave.editMode();
-        drag.setButtonText("Drag Audio into Project");
-    }
+    void invalidate() { wave.editMode(); }
     bool saveDeletePreference(bool skip) {
         PropertiesFile preferences(recordingPreferences());
         preferences.setValue(skipDeleteConfirmation, skip);
@@ -1913,10 +2016,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         preparedPin = t.pin;
         exportingSave = saveAs;
         invalidate();
-        if (!saveAs) {
+        if (!saveAs)
             wave.beginDragMode(r);
-            drag.setButtonText("Back to Editing");
-        }
         message = "Preparing WAV";
         auto origin = t.timecodeOrigin;
         job = std::async(std::launch::async, [source, r, dest, origin] {
@@ -1972,23 +2073,37 @@ class Editor final : public AudioProcessorEditor, private Timer {
             std::lock_guard lock(storageView->mutex);
             const auto &stats=storageView->stats;
             const auto size=[](uint64_t value){ return File::descriptionOfSizeInBytes(int64(value)); };
+            String text;
+            auto statusColour = muted;
             if (storageView->root != t.settings.root || storageView->project != t.settings.projectId)
-                storageStatus.setText("Calculating storage…", dontSendNotification);
-            else if (storageView->error.isNotEmpty()) storageStatus.setText("Storage: " + storageView->error, dontSendNotification);
+                text = "Calculating how much space recordings are using…";
+            else if (storageView->error.isNotEmpty())
+                text = "Could not measure storage: " + storageView->error;
             else {
-                String text;
-                if(t.recorder.busy()) text="Accepted ~"+size(uint64_t(t.recorder.elapsed())*t.settings.channels*4)+" | Committed "+size(uint64_t(t.recorder.committed())*t.settings.channels*4);
-                else text="Tape "+size(stats.currentBytes);
-                text+=" | Project "+size(stats.projectBytes)+" | Library "+size(stats.libraryBytes)+" | Free "+size(stats.availableBytes);
-                if(stats.availableBytes <= t.settings.criticalSpaceWarning) text="CRITICAL SPACE | "+text;
-                else if(stats.availableBytes <= t.settings.lowSpaceWarning) text="LOW SPACE | "+text;
-                storageStatus.setText(text,dontSendNotification);
-                storageStatus.setColour(Label::textColourId, stats.availableBytes<=t.settings.criticalSpaceWarning?red:stats.availableBytes<=t.settings.lowSpaceWarning?amber:muted);
+                if (t.recorder.busy())
+                    text = "Recording now: about " +
+                           size(uint64_t(t.recorder.elapsed()) * t.settings.channels * 4) +
+                           " accepted, " + size(uint64_t(t.recorder.committed()) * t.settings.channels * 4) +
+                           " written to disk. ";
+                else
+                    text = "This tape: " + size(stats.currentBytes) + ". ";
+                text += "This project: " + size(stats.projectBytes) + ". Library: " + size(stats.libraryBytes) +
+                        ". Free on the recording disk: " + size(stats.availableBytes) + ".";
+                if (stats.availableBytes <= t.settings.criticalSpaceWarning) {
+                    text = "Critical: the recording disk is almost full. " + text;
+                    statusColour = red;
+                } else if (stats.availableBytes <= t.settings.lowSpaceWarning) {
+                    text = "Low space on the recording disk. " + text;
+                    statusColour = amber;
+                }
             }
+            storageStatus.setColour(Label::textColourId, statusColour);
+            storageStatus.setText(text, dontSendNotification);
         }
         const auto st = t.recorder.status();
         const bool active = t.recorder.busy();
         const bool engaged = t.recordingEngaged();
+        recoverPlayback();
         const auto presentation = recordingPresentation(t.settings.follow, engaged, st);
         const auto *playbackStatus = t.preview.playing
             ? (t.preview.paused ? "Playback · Paused" : "Playback · Playing")
@@ -2085,11 +2200,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
         }
         const bool hasTape = !loaded.empty() && wave.info.frames > 0;
         const bool showPlayback = controlsVisible && !engaged;
-        const bool layoutChanged = play.isVisible() != showPlayback;
         for (auto *c : std::initializer_list<Component *>{&first, &back, &play, &pause, &stop, &forward, &last,
                                                          &loop, &previousMark, &nextMark, &undo, &redo})
             c->setVisible(showPlayback);
-        if (layoutChanged) resized();
         if (!hasTape) { undo.setEnabled(false); redo.setEnabled(false); }
         previousMark.setEnabled(!wave.overviewMarks.empty());
         nextMark.setEnabled(!wave.overviewMarks.empty());
@@ -2112,15 +2225,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
         detail.setText(status, dontSendNotification);
         for (auto *button : {&first, &back, &forward, &last})
             button->setEnabled(canMove);
-        play.setEnabled(canAudition);
+        play.setEnabled(showPlayback);
         pause.setEnabled(t.preview.playing && !t.recordingEngaged());
         loop.setEnabled(!t.recordingEngaged());
         stop.setEnabled(t.preview.playing || t.preview.position >= 0);
         if (wave.surface.isVisible() && (t.range.first != selectionAtStart.first ||
                                          t.range.end != selectionAtStart.end || t.pin != preparedPin))
             invalidate();
-        drag.setEnabled(wave.surface.isVisible() ||
-                        (!pending && !job.valid() && selection().end > selection().first));
         save.setEnabled(!pending && !job.valid() && selection().end > selection().first);
     }
 
@@ -2129,9 +2240,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
         setLookAndFeel(&theme);
         setWantsKeyboardFocus(true);
         setResizable(true, true);
-        setResizeLimits(740, 480, 1280, 860);
+        setResizeLimits(740, 480, 3840, 2160);
         show(wave, title, state, time, track, detail, record, mark, open, first, back,
-             play, pause, stop, forward, last, loop, publisher, save, drag, follow, freeRecord, newRecording, panicButton,
+             play, pause, stop, forward, last, loop, publisher, save, follow, freeRecord, newRecording, panicButton,
              settingsButton, markersButton, label, session, meter, undo, redo, previousMark, nextMark, trash);
         panicButton.setTooltip(String::fromUTF8("Panic — Stop & Reset"));
         panicButton.onClick = [this] {
@@ -2140,7 +2251,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
             update();
         };
         title.setText(sketch::brand::productName, dontSendNotification);
-        title.setFont(FontOptions(24.f, Font::bold));
         mark.setColour(TextButton::buttonColourId, amber);
         mark.setColour(TextButton::textColourOffId, background);
         record.onClick = [this] {
@@ -2214,57 +2324,50 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         maximumLength.onReturnKey = commitLength;
         maximumLength.onFocusLost = commitLength;
-        addAndMakeVisible(storageStatus);
-        storageStatus.setFont(FontOptions(11.f));
-        storageStatus.setTooltip("Accepted audio is an estimate, not a disk commitment. Project and library totals refresh every five seconds on a worker. Free space is measured on the recording volume.");
-        addAndMakeVisible(storageSettings);
-        storageSettings.onClick = [this] {
-            if (!hasFeature(Feature::StorageProtection)) {
-                message = "Storage protection is not available in this edition.";
+        auto showStorageLimits = [this] {
+            std::lock_guard lock(t.controls);
+            storageLow.setText(gigabytes(t.settings.lowSpaceWarning), false);
+            storageCritical.setText(gigabytes(t.settings.criticalSpaceWarning), false);
+            storageReserve.setText(gigabytes(t.settings.reserve), false);
+        };
+        auto commitStorage = [this, showStorageLimits] {
+            if (!hasFeature(Feature::StorageProtection))
+                return;
+            const auto warning = storageLow.getText().getDoubleValue();
+            const auto critical = storageCritical.getText().getDoubleValue();
+            const auto reserve = storageReserve.getText().getDoubleValue();
+            if (!std::isfinite(warning) || !std::isfinite(critical) || !std::isfinite(reserve) || reserve < .0625 ||
+                warning > 1024 || critical < reserve || warning < critical) {
+                message = "Set the low warning at or above the critical warning, and the critical warning at or "
+                          "above the reserve. The reserve must be at least 0.0625 GB.";
+                showStorageLimits();
+                update();
                 return;
             }
-            if (storageSheet)
-                return;
             constexpr auto bytesPerGiB = 1ull << 30;
-            storageSheet = std::make_unique<StorageSheet>();
-            auto &sheet = *storageSheet;
-            addAndMakeVisible(sheet);
-            sheet.setBounds(getLocalBounds().withSizeKeepingCentre(420, 220));
             {
                 std::lock_guard lock(t.controls);
-                sheet.warning.setText(String(double(t.settings.lowSpaceWarning) / bytesPerGiB), false);
-                sheet.critical.setText(String(double(t.settings.criticalSpaceWarning) / bytesPerGiB), false);
-                sheet.reserve.setText(String(double(t.settings.reserve) / bytesPerGiB), false);
+                t.settings.lowSpaceWarning = uint64_t(std::llround(warning * double(bytesPerGiB)));
+                t.settings.criticalSpaceWarning = uint64_t(std::llround(critical * double(bytesPerGiB)));
+                t.settings.reserve = uint64_t(std::llround(reserve * double(bytesPerGiB)));
             }
-            sheet.setWantsKeyboardFocus(true);
-            sheet.warning.grabKeyboardFocus();
-            sheet.onDone = [safe = SafePointer<Editor>(this)](bool save) {
-                if (!safe)
-                    return;
-                auto sheet = std::move(safe->storageSheet);
-                if (!sheet)
-                    return;
-                if (save) {
-                    constexpr auto bytesPerGiB = 1ull << 30;
-                    const auto warning = sheet->warning.getText().getDoubleValue();
-                    const auto critical = sheet->critical.getText().getDoubleValue();
-                    const auto reserve = sheet->reserve.getText().getDoubleValue();
-                    if (!std::isfinite(warning) || !std::isfinite(critical) || !std::isfinite(reserve) ||
-                        reserve < .0625 || warning > 1024 || critical < reserve || warning < critical) {
-                        safe->message = "Invalid storage thresholds: warning >= critical >= reserve >= 0.0625 GiB.";
-                    } else {
-                        std::lock_guard lock(safe->t.controls);
-                        safe->t.settings.lowSpaceWarning = uint64_t(warning * bytesPerGiB);
-                        safe->t.settings.criticalSpaceWarning = uint64_t(critical * bytesPerGiB);
-                        safe->t.settings.reserve = uint64_t(reserve * bytesPerGiB);
-                        safe->t.updateHostDisplay();
-                    }
-                }
-                safe->grabKeyboardFocus();
-                safe->update();
-            };
-            sheet.toFront(true);
+            showStorageLimits();
+            t.updateHostDisplay();
         };
+        for (auto *field : {&storageLow, &storageCritical, &storageReserve}) {
+            field->setInputRestrictions(8, "0123456789.");
+            field->onReturnKey = commitStorage;
+            field->onFocusLost = commitStorage;
+        }
+        storageLow.setTitle("Low space warning in gigabytes of free space");
+        storageCritical.setTitle("Critical space warning in gigabytes of free space");
+        storageReserve.setTitle("Reserved free space in gigabytes");
+        storageLow.setTooltip("Warn when free space on the recording disk falls below this many gigabytes.");
+        storageCritical.setTooltip(
+            "Show a stronger warning when free space falls below this many gigabytes. Keep it at or below the low warning.");
+        storageReserve.setTooltip(
+            "Stop recording when only this many gigabytes are left, so the disk is not filled.");
+        showStorageLimits();
         addChildComponent(recordings);
         open.onClick = [this] {
             sketch::Path root, selected;
@@ -2391,62 +2494,50 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         back.onClick = [skip] { skip(-1); };
         forward.onClick = [skip] { skip(1); };
+        play.setTooltip("Play the audio under the playhead. If the playhead is off the recording, playback starts at the beginning.");
         play.onClick = [this] {
-            const bool looping = t.preview.loop.load();
-            const auto cue = playbackCue(t.playhead(), selection(), wave.info.frames, looping, wave.info.rate);
-            const bool inside = t.playhead() >= cue.range.first && t.playhead() < cue.range.end;
-            if (t.preview.playing && (!looping || inside)) {
-                if (!previewRatesMatch(t.getSampleRate(), wave.info.rate)) {
-                    message = "Preview needs the project sample rate to match this recording.";
-                    update();
-                    return;
-                }
+            if (t.preview.playing.load() && t.preview.paused.load() && !t.preview.readFailed.load()) {
                 t.preview.paused = false;
+                playRecoveryStage = 1;
+                playRecoveryAt = Time::getMillisecondCounterHiRes();
                 update();
+                repaint();
                 return;
             }
-            playFrom(t.playhead(), false);
+            startPlayheadPlayback(false);
         };
         pause.onClick = [this] {
+            cancelPlayRecovery();
             if (t.preview.playing)
                 t.preview.paused = !t.preview.paused;
             update();
+            repaint();
         };
         stop.onClick = [this] {
+            cancelPlayRecovery();
             std::lock_guard lock(t.controls);
             const auto head = t.playhead();
             t.preview.stop();
             t.preview.position = head;
             update();
+            repaint();
         };
         loop.onClick = [this] {
             t.preview.loop = loop.getToggleState();
             if (t.preview.playing && t.preview.loop)
-                playFrom(t.playhead(), true);
+                startPlayheadPlayback(true);
         };
         publisher.setText(String(sketch::brand::publisherName).toUpperCase(), dontSendNotification);
         publisher.setColour(Label::textColourId, mint);
-        publisher.setFont(FontOptions(12.f, Font::bold));
         auto exportName = [this] {
             auto r = selection();
             return filePrefix(wave.info.project.empty() ? t.settings.sessionLabel : wave.info.project,
                               wave.info.track) +
                    "_" + std::to_string(r.first) + "-" + std::to_string(r.end);
         };
-        auto startDrag = [this, exportName] {
+        wave.armExport = [this, exportName] {
             prepare(t.selected / "Exports" / (exportName() + "_" + uuid().substr(0, 8) + ".wav"), false);
         };
-        drag.setTooltip("Hold the highlighted selection, or drag it past its edges. "
-                        "Drag up or down off the waveform to pick up the current selection.");
-        drag.onClick = [this, startDrag] {
-            if (wave.surface.isVisible()) {
-                invalidate();
-                message = "";
-                return;
-            }
-            startDrag();
-        };
-        wave.armExport = startDrag;
         save.onClick = [this, exportName] {
             picker = std::make_unique<FileChooser>(
                 "Save Selection", File(String((t.selected / (exportName() + ".wav")).string())), "*.wav", true,
@@ -2459,26 +2550,22 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                       true);
                 });
         };
-        for (auto *field : {&label, &session, &maximumLength}) {
+        for (auto *field : {&label, &session, &maximumLength, &storageLow, &storageCritical, &storageReserve}) {
             field->setColour(TextEditor::backgroundColourId, panel);
             field->setColour(TextEditor::outlineColourId, Colour(0xff435256));
         }
         addChildComponent(settingsPage);
-        for (Component *c : std::initializer_list<Component *>{&settingsTitle, &originTitle, &originHelp,
-                                                               &folderTitle, &folderPath, &folder, &timecode,
-                                                               &lengthTitle, &lengthHelp, &maximumLength,
-                                                               &triggersTitle, &markerSpace, &markerHotkey,
-                                                               &clearHotkey, &markerMidi, &dontAskDelete,
-                                                               &licenseTitle, &editionLabel, &licenseKey,
-                                                               &activateLicense, &deactivateLicense,
-                                                               &revalidateLicense, &purchasePro, &supportLink,
-                                                               &licenseStatus, &checkUpdates, &updateStatus,
-                                                               &editionOverride})
-            settingsPage.addAndMakeVisible(c);
+        for (Component *c : std::initializer_list<Component *>{
+                 &settingsTitle, &originTitle, &originHelp, &folderTitle, &folderPath, &folder, &timecode,
+                 &storageTitle, &storageHelp, &storageStatus, &storageLow, &storageLowCaption, &storageCritical,
+                 &storageCriticalCaption, &storageReserve, &storageReserveCaption, &storageUnavailable, &lengthTitle,
+                 &lengthHelp, &maximumLength, &triggersTitle, &markerSpace, &markerHotkey, &clearHotkey, &markerMidi,
+                 &dontAskDelete, &licenseTitle, &editionLabel, &licenseKey, &activateLicense, &deactivateLicense,
+                 &revalidateLicense, &purchasePro, &supportLink, &licenseStatus, &checkUpdates, &updateStatus,
+                 &editionOverride})
+            settingsPage.content.addAndMakeVisible(c);
         settingsTitle.setText("Settings", dontSendNotification);
-        settingsTitle.setFont(FontOptions(24.f, Font::bold));
         licenseTitle.setText("License", dontSendNotification);
-        licenseTitle.setFont(FontOptions(16.f, Font::bold));
         licenseKey.setTextToShowWhenEmpty("License key", Colours::grey);
         licenseKey.setColour(TextEditor::backgroundColourId, panel);
         licenseKey.setColour(TextEditor::outlineColourId, Colour(0xff435256));
@@ -2625,20 +2712,32 @@ class Editor final : public AudioProcessorEditor, private Timer {
             }
         }
         originTitle.setText("Default start timecode", dontSendNotification);
-        originTitle.setFont(FontOptions(16.f, Font::bold));
         originHelp.setText("Match Logic's project start. Recorded host timecode takes priority for export.", dontSendNotification);
         originHelp.setColour(Label::textColourId, muted);
         folderTitle.setText("Recording folder", dontSendNotification);
-        folderTitle.setFont(FontOptions(16.f, Font::bold));
         folderPath.setColour(Label::textColourId, muted);
         folderPath.setTooltip(String(t.settings.root.string()));
         folder.setButtonText("Choose Folder...");
+        storageTitle.setText("Storage", dontSendNotification);
+        storageHelp.setText(
+            "Space used by this tape, this project, and the library, plus free space on the recording disk. "
+            "The limits are gigabytes of free space. The low warning must stay at or above the critical warning, "
+            "and the critical warning must stay at or above the reserve.",
+            dontSendNotification);
+        storageHelp.setColour(Label::textColourId, muted);
+        storageHelp.setJustificationType(Justification::topLeft);
+        storageStatus.setJustificationType(Justification::topLeft);
+        storageLowCaption.setText("GB free — warn that the recording disk is getting low", dontSendNotification);
+        storageCriticalCaption.setText("GB free — warn that the recording disk is almost full", dontSendNotification);
+        storageReserveCaption.setText("GB free — stop recording and leave the disk this much room",
+                                      dontSendNotification);
+        storageUnavailable.setText("Storage protection is not available in this edition.", dontSendNotification);
+        for (auto *caption : {&storageLowCaption, &storageCriticalCaption, &storageReserveCaption, &storageUnavailable})
+            caption->setColour(Label::textColourId, muted);
         lengthTitle.setText("Maximum recording length", dontSendNotification);
-        lengthTitle.setFont(FontOptions(16.f, Font::bold));
         lengthHelp.setText("Whole minutes (0 for unlimited)", dontSendNotification);
         lengthHelp.setColour(Label::textColourId, muted);
         triggersTitle.setText("Marker triggers", dontSendNotification);
-        triggersTitle.setFont(FontOptions(16.f, Font::bold));
         markerSpace.setTooltip("Use Space during plug-in preview while Logic is stopped");
         markerSpace.onClick = [this] {
             std::lock_guard lock(t.controls);
@@ -2675,13 +2774,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
             else if (isPositiveAndBelow(id - 2, midiDevices.size()))
                 t.setMarkerMidiDevice(midiDevices[id - 2].identifier);
         };
-        settingsButton.onClick = [this, commitLength] {
+        settingsButton.onClick = [this, commitLength, commitStorage, showStorageLimits] {
             if (settingsOpen) {
                 commitLength();
+                commitStorage();
                 learningHotkey = false;
             } else {
                 std::lock_guard lock(t.controls);
                 maximumLength.setText(String(t.minutes), false);
+                showStorageLimits();
                 markerSpace.setToggleState(t.markerSpace, dontSendNotification);
                 dontAskDelete.setToggleState(PropertiesFile(recordingPreferences()).getBoolValue(skipDeleteConfirmation),
                                              dontSendNotification);
@@ -2705,10 +2806,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
             if (!settingsOpen && std::exchange(returnToRecordings, false))
                 open.onClick();
         };
-        state.setFont(FontOptions(14.f, Font::bold));
         track.setColour(Label::textColourId, muted);
         detail.setColour(Label::textColourId, muted);
-        time.setFont(FontOptions(Font::getDefaultMonospacedFontName(), 24.f, Font::bold));
         setSize(960, 600);
         update();
         startTimerHz(5);
@@ -2746,110 +2845,171 @@ class Editor final : public AudioProcessorEditor, private Timer {
     }
     void paint(Graphics &g) override {
         g.fillAll(background);
-        if (!settingsOpen) {
+        if (!settingsOpen && follow.getHeight() > 0 && mark.getHeight() > 0) {
+            auto band = follow.getBounds().getUnion(mark.getBounds());
+            band = band.expanded(roundToInt(getWidth() * 0.006f), roundToInt(getHeight() * 0.006f));
             g.setColour(panel);
-            g.fillRoundedRectangle(12.f, 98.f, float(getWidth() - 24), 94.f, radius);
+            g.fillRoundedRectangle(band.toFloat(), band.getHeight() * 0.08f);
         }
     }
     void resized() override {
-        auto area = getLocalBounds().reduced(sketch::ui::margin);
-        auto row = [&](int h) {
-            auto r = area.removeFromTop(h);
-            area.removeFromTop(sketch::ui::gap);
-            return r;
+        const float padX = getWidth() * 0.016f;
+        const float padY = getHeight() * 0.014f;
+        const float gap = getHeight() * 0.008f;
+        const float cellGap = getWidth() * 0.006f;
+        auto area = getLocalBounds().toFloat().reduced(padX, padY);
+        auto cell = [&](Component &c, float weight) {
+            return FlexItem(c).withFlex(weight).withMargin(FlexItem::Margin(0, cellGap, 0, 0));
         };
-        auto place = [](auto &r, Component &c, int w) { c.setBounds(r.removeFromLeft(w).reduced(3, 0)); };
-        auto r = row(32);
-        place(r, title, 150);
-        place(r, publisher, 90);
-        place(r, track, 100);
+        auto band = [&](FlexBox &row, float weight) {
+            return FlexItem(0.f, 0.f, row).withFlex(weight).withMargin(FlexItem::Margin(0, 0, gap, 0));
+        };
+        FlexBox header, identity, recordRow, markRow, markerRow, transportRow, actionRow, column;
+        header.flexDirection = identity.flexDirection = recordRow.flexDirection = markRow.flexDirection =
+            markerRow.flexDirection = transportRow.flexDirection = actionRow.flexDirection = FlexBox::Direction::row;
+        header.alignItems = identity.alignItems = recordRow.alignItems = markRow.alignItems = markerRow.alignItems =
+            transportRow.alignItems = actionRow.alignItems = FlexBox::AlignItems::stretch;
+        column.flexDirection = FlexBox::Direction::column;
+        column.alignItems = FlexBox::AlignItems::stretch;
         time.setJustificationType(Justification::centredRight);
-        settingsButton.setBounds(r.removeFromRight(110).reduced(3, 0));
-        panicButton.setBounds(r.removeFromRight(32).reduced(3, 0));
-        time.setBounds(r);
-        r = row(32);
-        place(r, session, 140);
-        place(r, label, 150);
-
-        place(r, open, 145);
-        place(r, state, 215);
-        r = row(38);
-        place(r, follow, 140);
-        place(r, freeRecord, 105);
-        place(r, record, 124);
-        place(r, newRecording, 124);
-        meter.setBounds(r.removeFromLeft(24).reduced(4, 2));
-        place(r, storageSettings, 100);
-        r = row(44);
-        storageStatus.setBounds(r.removeFromBottom(14));
-        mark.setBounds(r.withSizeKeepingCentre((r.getWidth() - 64) / 3 - 6, r.getHeight()));
-        if (!t.recordingEngaged()) {
-            r = row(32);
-            for (auto *button : {&first, &back, &forward, &last, &stop, &play, &pause})
-                place(r, *button, 32);
-            place(r, loop, 112);
-            place(r, undo, 72);
-            place(r, redo, 72);
-            place(r, trash, 36);
+        const float square = getHeight() * 0.052f;
+        header.items.add(cell(title, 1.6f));
+        header.items.add(cell(publisher, 1.f));
+        header.items.add(cell(track, 1.1f));
+        header.items.add(cell(time, 1.8f));
+        header.items.add(FlexItem(panicButton).withWidth(square).withMinWidth(square).withFlex(0.f, 0.f, square)
+                             .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
+        header.items.add(cell(settingsButton, 1.2f));
+        identity.items.add(cell(session, 1.4f));
+        identity.items.add(cell(label, 1.5f));
+        identity.items.add(cell(open, 1.45f));
+        identity.items.add(cell(state, 2.1f));
+        recordRow.items.add(cell(follow, 1.4f));
+        recordRow.items.add(cell(freeRecord, 1.05f));
+        recordRow.items.add(cell(record, 1.25f));
+        recordRow.items.add(cell(newRecording, 1.25f));
+        recordRow.items.add(FlexItem(meter).withWidth(getHeight() * 0.03f).withFlex(0.f, 0.f, getHeight() * 0.03f)
+                                .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
+        recordRow.items.add(FlexItem().withFlex(1.f));
+        markRow.items.add(FlexItem().withFlex(1.f));
+        markRow.items.add(cell(mark, 1.2f));
+        markRow.items.add(FlexItem().withFlex(1.f));
+        markerRow.items.add(cell(markersButton, 1.5f));
+        markerRow.items.add(cell(previousMark, 1.3f));
+        markerRow.items.add(cell(nextMark, 1.f));
+        markerRow.items.add(FlexItem().withFlex(4.f));
+        for (auto *button : {&first, &back, &forward, &last, &stop, &play, &pause})
+            transportRow.items.add(cell(*button, 1.f));
+        transportRow.items.add(cell(loop, 3.4f));
+        transportRow.items.add(cell(undo, 2.1f));
+        transportRow.items.add(cell(redo, 2.1f));
+        transportRow.items.add(cell(trash, 1.1f));
+        actionRow.items.add(cell(save, 1.3f));
+        actionRow.items.add(cell(detail, 3.f));
+        column.items.add(band(header, 1.f));
+        column.items.add(band(identity, 1.f));
+        column.items.add(band(recordRow, 1.15f));
+        column.items.add(band(markRow, 1.3f));
+        column.items.add(FlexItem(wave).withFlex(8.f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        column.items.add(band(markerRow, 1.f));
+        column.items.add(band(transportRow, 1.f));
+        column.items.add(band(actionRow, 1.f));
+        column.performLayout(area);
+        const auto headerBottom = column.items[0].currentBounds.getBottom();
+        settingsPage.setBounds(roundToInt(padX), roundToInt(headerBottom), roundToInt(getWidth() - padX * 2.f),
+                               std::max(1, roundToInt(getHeight() - headerBottom - padY)));
+        recordings.setBounds(getLocalBounds().reduced(roundToInt(getWidth() * 0.06f), roundToInt(getHeight() * 0.08f)));
+        const float rowH = getHeight() * 0.046f;
+        const float pageGap = getHeight() * 0.01f;
+        const float pagePad = getWidth() * 0.012f;
+        const bool protectStorage = hasFeature(Feature::StorageProtection);
+        storageUnavailable.setVisible(!protectStorage);
+        for (auto *field : {&storageLow, &storageCritical, &storageReserve})
+            field->setVisible(protectStorage);
+        for (auto *caption : {&storageLowCaption, &storageCriticalCaption, &storageReserveCaption})
+            caption->setVisible(protectStorage);
+        FlexBox page, timecodeRow, folderRow, lowRow, criticalRow, reserveRow, lengthRow, triggerRow, licenseRow, linkRow;
+        page.flexDirection = FlexBox::Direction::column;
+        page.alignItems = FlexBox::AlignItems::stretch;
+        page.justifyContent = FlexBox::JustifyContent::flexStart;
+        for (auto *row : {&timecodeRow, &folderRow, &lowRow, &criticalRow, &reserveRow, &lengthRow, &triggerRow,
+                          &licenseRow, &linkRow}) {
+            row->flexDirection = FlexBox::Direction::row;
+            row->alignItems = FlexBox::AlignItems::stretch;
         }
-
-        auto bottom = area.removeFromBottom(80);
-        area.removeFromBottom(5);
-        wave.setBounds(area.reduced(0, 4));
-        r = bottom.removeFromTop(32);
-        place(r, markersButton, 83);
-        if (!t.recordingEngaged()) {
-            place(r, previousMark, 70);
-            place(r, nextMark, 56);
+        auto stack = [&](Component &c, float lines) {
+            page.items.add(FlexItem(c).withFlex(0.f, 0.f, rowH * lines).withMargin(FlexItem::Margin(0, 0, pageGap, 0)));
+        };
+        auto stackRow = [&](FlexBox &row, float lines) {
+            page.items.add(FlexItem(0.f, 0.f, row).withFlex(0.f, 0.f, rowH * lines).withMargin(FlexItem::Margin(0, 0, pageGap, 0)));
+        };
+        stack(settingsTitle, 1.3f);
+        stack(originTitle, 0.9f);
+        stack(originHelp, 0.8f);
+        timecodeRow.items.add(cell(timecode, 0.f).withFlex(0.f, 0.f, getWidth() * 0.28f));
+        timecodeRow.items.add(FlexItem().withFlex(1.f));
+        stackRow(timecodeRow, 1.f);
+        stack(folderTitle, 0.9f);
+        stack(folderPath, 0.75f);
+        folderRow.items.add(cell(folder, 0.f).withFlex(0.f, 0.f, getWidth() * 0.2f));
+        folderRow.items.add(FlexItem().withFlex(1.f));
+        stackRow(folderRow, 1.f);
+        stack(storageTitle, 0.9f);
+        stack(storageHelp, 1.7f);
+        stack(storageStatus, 1.3f);
+        if (protectStorage) {
+            lowRow.items.add(cell(storageLow, 0.f).withFlex(0.f, 0.f, getWidth() * 0.1f));
+            lowRow.items.add(cell(storageLowCaption, 1.f));
+            criticalRow.items.add(cell(storageCritical, 0.f).withFlex(0.f, 0.f, getWidth() * 0.1f));
+            criticalRow.items.add(cell(storageCriticalCaption, 1.f));
+            reserveRow.items.add(cell(storageReserve, 0.f).withFlex(0.f, 0.f, getWidth() * 0.1f));
+            reserveRow.items.add(cell(storageReserveCaption, 1.f));
+            stackRow(lowRow, 1.f);
+            stackRow(criticalRow, 1.f);
+            stackRow(reserveRow, 1.f);
+        } else {
+            stack(storageUnavailable, 0.9f);
         }
-        bottom.removeFromTop(12);
-        r = bottom.removeFromTop(32);
-        place(r, drag, 185);
-        place(r, save, 130);
-        detail.setBounds(r);
-        recordings.setBounds(getLocalBounds().withSizeKeepingCentre(
-            std::min(680, getWidth() - 32), std::min(440, getHeight() - 64)));
-        settingsPage.setBounds(16, 64, getWidth() - 32, getHeight() - 80);
-        auto pageArea = settingsPage.getLocalBounds().reduced(8);
-        settingsTitle.setBounds(pageArea.removeFromTop(36));
-        pageArea.removeFromTop(8);
-        originTitle.setBounds(pageArea.removeFromTop(28));
-        originHelp.setBounds(pageArea.removeFromTop(25));
-        timecode.setBounds(pageArea.removeFromTop(32).removeFromLeft(240));
-        pageArea.removeFromTop(8);
-        folderTitle.setBounds(pageArea.removeFromTop(28));
-        folderPath.setBounds(pageArea.removeFromTop(25));
-        folder.setBounds(pageArea.removeFromTop(32).removeFromLeft(160));
-        pageArea.removeFromTop(8);
-        lengthTitle.setBounds(pageArea.removeFromTop(28));
-        auto lengthRow = pageArea.removeFromTop(32);
-        maximumLength.setBounds(lengthRow.removeFromLeft(100));
-        lengthHelp.setBounds(lengthRow.withTrimmedLeft(8));
-        dontAskDelete.setBounds(pageArea.removeFromTop(32).removeFromLeft(335));
-        triggersTitle.setBounds(pageArea.removeFromTop(28));
-        auto triggers = pageArea.removeFromTop(32);
-        place(triggers, markerSpace, 145);
-        place(triggers, markerHotkey, 145);
-        place(triggers, clearHotkey, 60);
-        place(triggers, markerMidi, 230);
-        pageArea.removeFromTop(8);
-        licenseTitle.setBounds(pageArea.removeFromTop(28));
-        editionLabel.setBounds(pageArea.removeFromTop(22));
-        auto licenseRow = pageArea.removeFromTop(32);
-        licenseKey.setBounds(licenseRow.removeFromLeft(220));
-        licenseRow.removeFromLeft(8);
-        place(licenseRow, activateLicense, 90);
-        place(licenseRow, deactivateLicense, 100);
-        place(licenseRow, revalidateLicense, 100);
-        auto linkRow = pageArea.removeFromTop(32);
-        place(linkRow, purchasePro, 110);
-        place(linkRow, supportLink, 90);
-        place(linkRow, checkUpdates, 140);
-        place(linkRow, editionOverride, 180);
-        licenseStatus.setBounds(pageArea.removeFromTop(22));
-        updateStatus.setBounds(pageArea.removeFromTop(22));
-        if (storageSheet)
-            storageSheet->setBounds(getLocalBounds().withSizeKeepingCentre(420, 220));
+        stack(lengthTitle, 0.9f);
+        lengthRow.items.add(cell(maximumLength, 0.f).withFlex(0.f, 0.f, getWidth() * 0.12f));
+        lengthRow.items.add(cell(lengthHelp, 1.f));
+        stackRow(lengthRow, 1.f);
+        stack(dontAskDelete, 1.f);
+        stack(triggersTitle, 0.9f);
+        triggerRow.items.add(cell(markerSpace, 1.5f));
+        triggerRow.items.add(cell(markerHotkey, 1.5f));
+        triggerRow.items.add(cell(clearHotkey, 0.7f));
+        triggerRow.items.add(cell(markerMidi, 2.2f));
+        stackRow(triggerRow, 1.f);
+        stack(licenseTitle, 0.9f);
+        stack(editionLabel, 0.7f);
+        licenseRow.items.add(cell(licenseKey, 2.2f));
+        licenseRow.items.add(cell(activateLicense, 1.f));
+        licenseRow.items.add(cell(deactivateLicense, 1.1f));
+        licenseRow.items.add(cell(revalidateLicense, 1.1f));
+        stackRow(licenseRow, 1.f);
+        linkRow.items.add(cell(purchasePro, 1.1f));
+        linkRow.items.add(cell(supportLink, 0.9f));
+        linkRow.items.add(cell(checkUpdates, 1.4f));
+        linkRow.items.add(cell(editionOverride, 1.8f));
+        stackRow(linkRow, 1.f);
+        stack(licenseStatus, 0.7f);
+        stack(updateStatus, 0.7f);
+        const float contentWidth = std::max(1.f, float(settingsPage.getWidth()) - getWidth() * 0.02f);
+        page.performLayout(Rectangle<float>(pagePad, pagePad, std::max(1.f, contentWidth - pagePad * 2.f), getHeight() * 6.f));
+        const float contentBottom = page.items.isEmpty() ? pagePad : page.items.getLast().currentBounds.getBottom();
+        settingsPage.content.setSize(settingsPage.getWidth(), std::max(settingsPage.getHeight(), roundToInt(contentBottom + pagePad)));
+        for (auto *label : {&title, &publisher, &state, &settingsTitle, &originTitle, &folderTitle, &storageTitle,
+                            &lengthTitle, &triggersTitle, &licenseTitle})
+            fitLabel(*label, true);
+        fitLabel(time, true, true);
+        for (auto *label : {&track, &detail, &originHelp, &folderPath, &storageHelp, &storageStatus, &storageLowCaption,
+                            &storageCriticalCaption, &storageReserveCaption, &storageUnavailable, &lengthHelp,
+                            &editionLabel, &licenseStatus, &updateStatus})
+            fitLabel(*label, false);
+        for (auto *field : {&label, &session, &maximumLength, &storageLow, &storageCritical, &storageReserve, &licenseKey})
+            fitField(*field);
+        repaint();
     }
 };
 } // namespace

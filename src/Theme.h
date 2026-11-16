@@ -4,8 +4,30 @@ namespace sketch::ui {
 inline const juce::Colour background{0xff141a1f}, panel{0xff253139}, leader{0xff1a140f}, control{0xff34444e},
     hover{0xff435965}, border{0xff4b5560}, ink{0xffedf0f3}, muted{0xffa8b2bd},
     mint{0xff9ad5bc}, amber{0xfff5c77f}, blue{0xff70d8ff}, red{0xffff6268};
-inline constexpr int margin = 16, gap = 8, height = 32;
-inline constexpr float radius = 5.f, fontSize = 14.f;
+inline constexpr float waveRulerPortion = 0.14f, waveOverviewPortion = 0.085f, waveOverviewRulerPortion = 0.06f;
+inline int scaledBand(int length, float portion) {
+    return std::max(1, juce::roundToInt(float(length) * portion));
+}
+inline int waveRuler(int height) { return scaledBand(height, waveRulerPortion); }
+inline int waveOverview(int height) { return scaledBand(height, waveOverviewPortion); }
+inline int waveOverviewRuler(int height) { return scaledBand(height, waveOverviewRulerPortion); }
+inline int waveOverviewTop(int height) { return height - waveOverview(height) - waveOverviewRuler(height); }
+inline int wavePlayheadSampleY(int height) {
+    const int top = waveRuler(height);
+    const int bottom = waveOverviewTop(height);
+    return top + std::max(1, (bottom - top) / 5);
+}
+inline int waveOverviewHitY(int height) {
+    return waveOverviewTop(height) + std::max(1, waveOverview(height) / 2);
+}
+inline int waveOverviewBorderY(int height) { return waveOverviewTop(height) + 1; }
+inline int waveOverviewTickY(int height) {
+    const int top = waveOverviewTop(height) + waveOverview(height);
+    return top + std::max(1, waveOverviewRuler(height) / 6);
+}
+inline float scaledText(float height, float portion = 0.62f) {
+    return std::max(1.f, height * portion);
+}
 class Theme final : public juce::LookAndFeel_V4 {
   public:
     Theme() {
@@ -28,41 +50,80 @@ class Theme final : public juce::LookAndFeel_V4 {
         setColour(juce::TooltipWindow::backgroundColourId, control);
         setColour(juce::TooltipWindow::textColourId, ink);
     }
-    juce::Font getTextButtonFont(juce::TextButton &b, int) override {
-        if (b.getTitle() == "Backward marker" || b.getTitle() == "Forward marker")
-            return juce::FontOptions(20.f, juce::Font::bold);
-        return juce::FontOptions(b.getTitle() == "Recording action" ? 19.f : fontSize);
+    juce::Font getTextButtonFont(juce::TextButton &b, int buttonHeight) override {
+        const float h = buttonHeight > 0 ? float(buttonHeight) : float(b.getHeight());
+        return juce::FontOptions(scaledText(h, 0.42f), juce::Font::bold);
     }
-    juce::Font getComboBoxFont(juce::ComboBox &) override { return juce::FontOptions(fontSize); }
+    juce::Font getComboBoxFont(juce::ComboBox &box) override {
+        return juce::FontOptions(scaledText(float(box.getHeight()), 0.48f));
+    }
     juce::Font getLabelFont(juce::Label &l) override { return l.getFont(); }
+    juce::Font getPopupMenuFont() override {
+        const auto *focused = juce::Component::getCurrentlyFocusedComponent();
+        const float h = focused != nullptr ? float(focused->getHeight())
+                                            : float(juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.getHeight()) * 0.018f;
+        return juce::FontOptions(scaledText(h, 0.46f));
+    }
+    juce::Font getAlertWindowTitleFont() override { return alertFont(0.022f, juce::Font::bold); }
+    juce::Font getAlertWindowMessageFont() override { return alertFont(0.016f, juce::Font::plain); }
+    juce::Font getAlertWindowFont() override { return alertFont(0.016f, juce::Font::plain); }
+    int getAlertWindowButtonHeight() override {
+        return scaledBand(juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.getHeight(), 0.028f);
+    }
+    void drawToggleButton(juce::Graphics &g, juce::ToggleButton &button, bool highlighted, bool down) override {
+        const float fontSize = scaledText(float(button.getHeight()), 0.62f);
+        const float tick = fontSize * 1.05f;
+        const float x = float(button.getHeight()) * 0.12f;
+        drawTickBox(g, button, x, (float(button.getHeight()) - tick) * 0.5f, tick, tick, button.getToggleState(),
+                    button.isEnabled(), highlighted, down);
+        g.setColour(button.findColour(juce::ToggleButton::textColourId));
+        g.setFont(juce::FontOptions(fontSize));
+        if (!button.isEnabled())
+            g.setOpacity(0.5f);
+        g.drawFittedText(button.getButtonText(),
+                         button.getLocalBounds().withTrimmedLeft(juce::roundToInt(x + tick + x)).withTrimmedRight(juce::roundToInt(x)),
+                         juce::Justification::centredLeft, 2);
+    }
     void drawButtonBackground(juce::Graphics &g, juce::Button &b, const juce::Colour &, bool over,
                               bool down) override {
-        auto r = b.getLocalBounds().toFloat().reduced(.5f);
+        auto r = b.getLocalBounds().toFloat();
+        r = r.reduced(r.getHeight() * 0.02f);
+        const float corner = r.getHeight() * 0.16f;
         auto fill = down ? border : over ? hover : control;
         if (b.getTitle() == "Recording mode" || b.getTitle() == "Free recording mode")
             fill = b.getToggleState() ? juce::Colour(0xff2f665a) : control;
         g.setColour(fill.withAlpha(b.isEnabled() ? 1.f : .55f));
-        g.fillRoundedRectangle(r, radius);
+        g.fillRoundedRectangle(r, corner);
         if (b.hasKeyboardFocus(true)) {
             g.setColour(mint);
-            g.drawRoundedRectangle(r, radius, 1.5f);
+            g.drawRoundedRectangle(r, corner, std::max(1.f, r.getHeight() * 0.045f));
         }
     }
     void drawComboBox(juce::Graphics &g, int w, int h, bool down, int, int, int, int,
                       juce::ComboBox &box) override {
-        auto r = box.getLocalBounds().toFloat().reduced(.5f);
+        auto r = box.getLocalBounds().toFloat().reduced(float(h) * 0.02f);
+        const float corner = r.getHeight() * 0.16f;
         g.setColour(down || box.isMouseOver() ? hover : control);
-        g.fillRoundedRectangle(r, radius);
+        g.fillRoundedRectangle(r, corner);
         if (box.hasKeyboardFocus(true)) {
             g.setColour(mint);
-            g.drawRoundedRectangle(r, radius, 1.5f);
+            g.drawRoundedRectangle(r, corner, std::max(1.f, r.getHeight() * 0.045f));
         }
         g.setColour(box.isEnabled() ? ink : muted);
+        const float inset = float(w) * 0.04f;
+        const float mid = float(h) * 0.5f;
+        const float rise = float(h) * 0.08f;
         juce::Path arrow;
-        arrow.startNewSubPath(float(w - 18), h / 2.f - 2);
-        arrow.lineTo(float(w - 14), h / 2.f + 2);
-        arrow.lineTo(float(w - 10), h / 2.f - 2);
-        g.strokePath(arrow, juce::PathStrokeType(1.5f));
+        arrow.startNewSubPath(float(w) - inset * 1.8f, mid - rise);
+        arrow.lineTo(float(w) - inset * 1.2f, mid + rise);
+        arrow.lineTo(float(w) - inset * 0.6f, mid - rise);
+        g.strokePath(arrow, juce::PathStrokeType(std::max(1.f, float(h) * 0.06f)));
+    }
+
+  private:
+    static juce::Font alertFont(float portion, int style) {
+        const int display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.getHeight();
+        return juce::FontOptions(scaledText(float(display), portion), style);
     }
 };
 }

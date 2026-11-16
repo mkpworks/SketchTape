@@ -21,10 +21,15 @@ class InputMeter final : public juce::Component, private juce::Timer {
         setTitle("Input level");
         startTimerHz(30);
     }
+    void resized() override { repaint(); }
     void paint(juce::Graphics &g) override {
         g.fillAll(juce::Colour(0xff101819));
         int channels = std::clamp(tape.getTotalNumInputChannels(), 1, 2);
-        int w = (getWidth() - 5) / channels;
+        const int insetX = std::max(1, juce::roundToInt(getWidth() * 0.08f));
+        const int insetY = std::max(1, juce::roundToInt(getHeight() * 0.06f));
+        int w = std::max(1, (getWidth() - insetX) / channels);
+        const int gap = std::max(1, juce::roundToInt(getWidth() * 0.04f));
+        const int band = std::max(1, (getHeight() - insetY * 2) / 16);
         for (int c = 0; c < channels; ++c)
             for (int i = 0; i < 16; ++i) {
                 float threshold = -60.f + (i + 1) * 3.75f;
@@ -32,8 +37,8 @@ class InputMeter final : public juce::Component, private juce::Timer {
                               : i >= 13 ? juce::Colour(0xffe5be60)
                                         : juce::Colour(0xff68d58b);
                 g.setColour((i == 15 ? clip[c] > 0 : db[c] >= threshold) ? colour : colour.withAlpha(.13f));
-                int y = (15 - i) * (getHeight() - 4) / 16 + 2;
-                g.fillRect(2 + c * w, y, w - 1, std::max(1, (getHeight() - 4) / 16 - 1));
+                int y = insetY + (15 - i) * band;
+                g.fillRect(insetX / 2 + c * w, y, std::max(1, w - gap), std::max(1, band - gap));
             }
     }
 };
@@ -60,15 +65,18 @@ class TransportButton final : public juce::TextButton {
         actionColour = colour;
         repaint();
     }
+    void resized() override { repaint(); }
     void paintButton(juce::Graphics &g, bool hover, bool down) override {
-        auto r = getLocalBounds().toFloat().reduced(1);
+        auto r = getLocalBounds().toFloat();
+        const float corner = r.getHeight() * 0.16f;
+        r = r.reduced(r.getHeight() * 0.04f);
         g.setColour(getToggleState() ? (key == TransportKey::record ? juce::Colour(0xff71333b)
                                                                  : juce::Colour(0xff2f665a))
                                     : down ? sketch::ui::border : hover ? sketch::ui::hover : sketch::ui::control);
-        g.fillRoundedRectangle(r, sketch::ui::radius);
+        g.fillRoundedRectangle(r, corner);
         if (hasKeyboardFocus(true)) {
             g.setColour(sketch::ui::mint);
-            g.drawRoundedRectangle(r, sketch::ui::radius, 1.5f);
+            g.drawRoundedRectangle(r, corner, std::max(1.f, getHeight() * 0.045f));
         }
         if (key == TransportKey::record) {
             paintRecord(g);
@@ -78,7 +86,8 @@ class TransportButton final : public juce::TextButton {
                     : getToggleState() ? juce::Colour(0xffa5e6bf)
                                        : juce::Colour(0xffdee7e5));
         juce::Graphics::ScopedSaveState save(g);
-        g.addTransform(juce::AffineTransform::translation(r.getCentreX(), r.getCentreY()));
+        const float icon = getHeight() / 32.f;
+        g.addTransform(juce::AffineTransform::scale(icon, icon).translated(r.getCentreX(), r.getCentreY()));
         auto triangle = [&](float x, bool right) {
             juce::Path p;
             float d = right ? 1 : -1;
@@ -135,21 +144,24 @@ class TransportButton final : public juce::TextButton {
 
   private:
     void paintRecord(juce::Graphics &g) const {
-        auto bounds = getLocalBounds().toFloat().reduced(8, 0);
+        auto bounds = getLocalBounds().toFloat().reduced(getWidth() * 0.06f, 0);
         const float cy = bounds.getCentreY();
-        juce::Rectangle<float> circle(bounds.getX(), cy - 8.f, 16.f, 16.f);
+        const float diameter = getHeight() * 0.42f;
+        juce::Rectangle<float> circle(bounds.getX(), cy - diameter * 0.5f, diameter, diameter);
         g.setColour(sketch::ui::red);
+        const float stroke = std::max(1.f, getHeight() * 0.045f);
         if (indicator == sketch::RecordIndicator::recording ||
             (indicator == sketch::RecordIndicator::waiting && flashOn))
             g.fillEllipse(circle);
         else
-            g.drawEllipse(circle, 1.5f);
+            g.drawEllipse(circle, stroke);
         if (getToggleState())
-            g.drawEllipse(circle.expanded(3.f), 1.5f);
+            g.drawEllipse(circle.expanded(getHeight() * 0.08f), stroke);
         g.setColour(actionColour);
-        g.setFont(juce::FontOptions(14.f, juce::Font::bold));
-        g.drawFittedText(getButtonText(), juce::roundToInt(circle.getRight() + 6.f), juce::roundToInt(bounds.getY()),
-                         juce::roundToInt(bounds.getRight() - circle.getRight() - 6.f), juce::roundToInt(bounds.getHeight()),
+        g.setFont(juce::FontOptions(sketch::ui::scaledText(float(getHeight()), 0.42f), juce::Font::bold));
+        const float gap = getWidth() * 0.04f;
+        g.drawFittedText(getButtonText(), juce::roundToInt(circle.getRight() + gap), juce::roundToInt(bounds.getY()),
+                         juce::roundToInt(bounds.getRight() - circle.getRight() - gap), juce::roundToInt(bounds.getHeight()),
                          juce::Justification::centredLeft, 1);
     }
 };

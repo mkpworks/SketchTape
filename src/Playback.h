@@ -70,4 +70,15 @@ inline PlaybackCue playbackCue(Frame playhead, Range selection, Frame tapeFrames
     return {Range{0, tapeFrames}, start};
 }
 
+// The play button starts on the sample under the playhead and continues through
+// the recording. The leader and any other frame outside the recording have no
+// audio, so playback starts at the first sample instead.
+inline PlaybackCue playTransportCue(Frame playhead, Frame tapeFrames) {
+    tapeFrames = std::max<Frame>(0, tapeFrames);
+    if (tapeFrames <= 0)
+        return {};
+    const Frame start = playhead >= 0 && playhead < tapeFrames ? playhead : 0;
+    return {Range{0, tapeFrames}, start};
+}
+
 } // namespace sketch

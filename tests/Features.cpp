@@ -127,6 +127,15 @@ static void testPlaybackHelper() {
     auto whole = playbackCue(10000, {0, 0}, 10000, true, 48000);
     CHECK(whole.start == 0 && whole.range.first == 0 && whole.range.end == 10000);
 
+    auto underHead = playTransportCue(1500, 10000);
+    CHECK(underHead.start == 1500 && underHead.range.first == 0 && underHead.range.end == 10000);
+    auto leader = playTransportCue(10000, 10000);
+    CHECK(leader.start == 0 && leader.range.end == 10000);
+    auto before = playTransportCue(-5, 10000);
+    CHECK(before.start == 0 && before.range.first == 0);
+    CHECK(playTransportCue(0, 10000).start == 0);
+    CHECK(playTransportCue(40, 0).range.end == 0);
+
     CHECK(returnToStartFrame({100, 400}, 1000) == 100);
     CHECK(returnToStartFrame({0, 0}, 1000) == 0);
     CHECK(returnToStartFrame({250, 250}, 1000) == 0);

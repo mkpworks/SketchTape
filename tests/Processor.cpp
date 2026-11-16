@@ -15,6 +15,15 @@ void check(bool ok, const char *message) {
     if (!ok)
         throw std::runtime_error(message);
 }
+template <typename Match> bool findVisible(Component &root, Match match) {
+    for (auto *child : root.getChildren()) {
+        if (child == nullptr || !child->isVisible())
+            continue;
+        if (match(*child) || findVisible(*child, match))
+            return true;
+    }
+    return false;
+}
 struct Clock final : AudioPlayHead {
     PositionInfo p;
     Optional<PositionInfo> getPosition() const override {
@@ -257,24 +266,51 @@ int main(int argc, char **argv) {
         check(marked.range.first == cycle && marked.range.end == 2 * cycle, "pass alignment");
         a.pin = marks(path).front();
         a.range = marked.range;
+        a.preview.position = (marked.range.first + marked.range.end) / 2;
         check(path.filename().string().starts_with("Test_Project_Test bass_"),
               "project and track in recording name");
         {
             std::unique_ptr<AudioProcessorEditor> shot(a.createEditor());
-            TextButton *prepare = nullptr;
+            Component *wave = nullptr;
             for (auto *child : shot->getChildren())
-                if (auto *button = dynamic_cast<TextButton *>(child);
-                    button && button->getButtonText() == "Drag Audio into Project")
-                    prepare = button;
-            check(prepare && prepare->isEnabled(), "completed flag enables prepare");
-            prepare->onClick();
+                if (child->getTitle() == "Waveform selection and overview")
+                    wave = child;
             Component *overlay = nullptr;
             for (auto *component : shot->getChildren())
                 for (auto *child : component->getChildren())
                     if (child->getTitle() == "Drag selected waveform into project")
                         overlay = child;
-            check(overlay && overlay->isVisible() && overlay->getMouseCursor() == MouseCursor::WaitCursor,
+            check(wave && overlay, "waveform drag target exists");
+            const float bodyY = (sketch::ui::waveRuler(wave->getHeight()) +
+                                 sketch::ui::waveOverviewTop(wave->getHeight())) *
+                                0.5f;
+            auto waveMouse = [&](float x, float downX, bool dragged) {
+                return MouseEvent(Desktop::getInstance().getMainMouseSource(), {x, bodyY},
+                                  ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, wave, wave,
+                                  Time::getCurrentTime(), {downX, bodyY}, Time::getCurrentTime(), 1, dragged);
+            };
+            int runStart = -1, bodyStart = -1, bodyEnd = -1;
+            for (int x = 0; x < wave->getWidth(); ++x) {
+                wave->mouseMove(waveMouse(float(x), float(x), false));
+                const bool hand = wave->getMouseCursor() == MouseCursor::DraggingHandCursor;
+                if (hand && runStart < 0)
+                    runStart = x;
+                if (!hand && runStart >= 0) {
+                    if (x - runStart > 24)
+                        bodyStart = runStart, bodyEnd = x;
+                    runStart = -1;
+                }
+            }
+            check(bodyEnd > bodyStart, "completed selection can be held for export");
+            const float holdX = (bodyStart + bodyEnd) * 0.5f;
+            wave->mouseDown(waveMouse(holdX, holdX, false));
+            for (int i = 0; i < 40 && !overlay->isVisible(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                Timer::callPendingTimersSynchronously();
+            }
+            check(overlay->isVisible() && overlay->getMouseCursor() == MouseCursor::WaitCursor,
                   "waveform in preparation mode");
+            wave->mouseUp(waveMouse(holdX, holdX, false));
             for (int i = 0; i < 300 && overlay->getMouseCursor() != MouseCursor::DraggingHandCursor; ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 Timer::callPendingTimersSynchronously();
@@ -298,15 +334,21 @@ int main(int argc, char **argv) {
                 out.truncate();
                 PNGImageFormat().writeImageToStream(image, out);
             }
-            prepare->onClick();
-            check(!overlay->isVisible() && a.range.first == cycle && a.range.end == 2 * cycle,
-                  "return to range editing");
+            const auto keptPin = a.pin;
+            const auto keptRange = a.range;
+            a.pin = -1;
+            a.range = {};
+            for (int i = 0; i < 20 && overlay->isVisible(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                Timer::callPendingTimersSynchronously();
+            }
+            check(!overlay->isVisible(), "changing the selection leaves drag mode");
+            a.pin = keptPin;
+            a.range = keptRange;
+            check(a.range.first == cycle && a.range.end == 2 * cycle, "selection remains available for editing");
             TextButton *markButton = nullptr, *stopButton = nullptr, *settingsButton = nullptr,
                        *markersButton = nullptr, *playButton = nullptr;
-            Component *wave = nullptr;
             for (auto *child : shot->getChildren()) {
-                if (child->getTitle() == "Waveform selection and overview")
-                    wave = child;
                 if (auto *button = dynamic_cast<TextButton *>(child)) {
                     if (button->getTitle() == "Mark passage") markButton = button;
                     if (button->getTitle() == "Stop") stopButton = button;
@@ -406,7 +448,7 @@ int main(int argc, char **argv) {
                 shot->setSize(size.x, size.y);
                 markButton->onClick(); // Refresh the centred viewport at each size.
                 const auto headImage = wave->createComponentSnapshot(wave->getLocalBounds());
-                check(headImage.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+                check(headImage.getPixelAt(wave->getWidth() / 2, sketch::ui::wavePlayheadSampleY(wave->getHeight())) == sketch::ui::blue,
                       "contrasting playhead remains centred at each window size");
                 for (auto *child : shot->getChildren())
                     if (child->isVisible())
@@ -435,7 +477,7 @@ int main(int argc, char **argv) {
             a.preview.position = info.frames / 2;
             markButton->onClick();
             const auto rulerImage = wave->createComponentSnapshot(wave->getLocalBounds());
-            const int rulerY = rulerImage.getHeight() - 17;
+            const int rulerY = sketch::ui::waveOverviewTickY(rulerImage.getHeight());
             int tickCount = 0;
             for (int x = 0; x < rulerImage.getWidth(); ++x)
                 if (rulerImage.getPixelAt(x, rulerY) != sketch::ui::background)
@@ -451,7 +493,7 @@ int main(int argc, char **argv) {
                 const auto image = wave->createComponentSnapshot(wave->getLocalBounds());
                 int bestStart = 0, bestLength = 0, start = 0, length = 0;
                 for (int x = 0; x < image.getWidth(); ++x) {
-                    if (image.getPixelAt(x, image.getHeight() - 41) == sketch::ui::blue) {
+                    if (image.getPixelAt(x, sketch::ui::waveOverviewBorderY(image.getHeight())) == sketch::ui::blue) {
                         if (!length) start = x;
                         if (++length > bestLength) { bestStart = start; bestLength = length; }
                     } else length = 0;
@@ -460,7 +502,7 @@ int main(int argc, char **argv) {
                 return Rectangle<int>(bestStart, 0, bestLength, 1);
             };
             auto mouse = [&](float x, float downX, bool dragged) {
-                const float y = float(wave->getHeight() - 30);
+                const float y = float(sketch::ui::waveOverviewHitY(wave->getHeight()));
                 return MouseEvent(Desktop::getInstance().getMainMouseSource(), {x, y},
                                   ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, wave, wave,
                                   Time::getCurrentTime(), {downX, y}, Time::getCurrentTime(), 1, dragged);
@@ -472,7 +514,7 @@ int main(int argc, char **argv) {
             };
             const Frame overviewMarker = cycle + 257;
             const int markerX = roundToInt(double(overviewMarker) * wave->getWidth() / info.frames);
-            check(rulerImage.getPixelAt(markerX, wave->getHeight() - 30) == sketch::ui::amber,
+            check(rulerImage.getPixelAt(markerX, sketch::ui::waveOverviewHitY(wave->getHeight())) == sketch::ui::amber,
                   "overview shows the marker at its full-tape position");
             wave->mouseDown(mouse(float(markerX), float(markerX), false));
             wave->mouseUp(mouse(float(markerX), float(markerX), false));
@@ -493,7 +535,7 @@ int main(int argc, char **argv) {
             check(viewport() == initialView, "body grab does not jump to centre");
             wave->mouseDrag(mouse(grab + 60, grab, true));
             const auto moving = wave->createComponentSnapshot(wave->getLocalBounds());
-            check(moving.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+            check(moving.getPixelAt(wave->getWidth() / 2, sketch::ui::wavePlayheadSampleY(wave->getHeight())) == sketch::ui::blue,
                   "playhead stays centred while dragging the overview box");
             wave->mouseUp(mouse(grab + 60, grab, true));
             const auto panned = viewport();
@@ -505,9 +547,9 @@ int main(int argc, char **argv) {
                       a.range.first == initialRange.first && a.range.end == initialRange.end,
                   "overview pan cues the centre and preserves the audio selection");
             playButton->onClick();
-            check(a.preview.playing && a.preview.loop && a.playhead() == initialRange.first &&
+            check(a.preview.playing && a.playhead() == pannedHead &&
                       a.range.first == initialRange.first && a.range.end == initialRange.end,
-                  "loop playback outside the selection starts at the beginning of the loop");
+                  "play starts at the audio under the playhead");
             stopButton->onClick();
             const auto beforeGrip = viewport();
             gesture(float(beforeGrip.getX() + 2), float(beforeGrip.getX() + 62));
@@ -528,14 +570,14 @@ int main(int argc, char **argv) {
             check(viewport().getX() == 0, "pan clamps at tape start");
             check(a.playhead() == 0, "first sample can sit under the centred playhead");
             const auto atStartImage = wave->createComponentSnapshot(wave->getLocalBounds());
-            check(atStartImage.getPixelAt(8, 50) == sketch::ui::leader,
+            check(atStartImage.getPixelAt(8, sketch::ui::wavePlayheadSampleY(wave->getHeight())) == sketch::ui::leader,
                   "left leader is empty darkened tape");
             const auto atStart = viewport();
             gesture(float(atStart.getCentreX()), float(wave->getWidth() + 1000));
             check(std::abs(viewport().getRight() - wave->getWidth()) <= 1, "pan clamps at tape end");
             check(a.playhead() == info.frames, "end of the recording can sit under the centred playhead");
             const auto atEndImage = wave->createComponentSnapshot(wave->getLocalBounds());
-            check(atEndImage.getPixelAt(wave->getWidth() - 8, 50) == sketch::ui::leader,
+            check(atEndImage.getPixelAt(wave->getWidth() - 8, sketch::ui::wavePlayheadSampleY(wave->getHeight())) == sketch::ui::leader,
                   "right leader is empty darkened tape");
             a.preview.play(path, info, marked.range, cycle + 123);
             const auto playingHead = a.playhead();
@@ -549,19 +591,19 @@ int main(int argc, char **argv) {
             check(viewport() == browsed, "playback refresh retains manual viewport");
             stopButton->onClick();
             const auto followed = wave->createComponentSnapshot(wave->getLocalBounds());
-            check(followed.getPixelAt(wave->getWidth() / 2, 50) == sketch::ui::blue,
+            check(followed.getPixelAt(wave->getWidth() / 2, sketch::ui::wavePlayheadSampleY(wave->getHeight())) == sketch::ui::blue,
                   "stopping playback restores centred following");
             a.preview.stop();
             settingsButton->onClick();
             check(!wave->isVisible(), "settings hides tape controls");
-            bool foundFolder = false, foundOrigin = false;
-            for (auto *parent : shot->getChildren())
-                if (parent->isVisible())
-                    for (auto *child : parent->getChildren())
-                        if (auto *button = dynamic_cast<TextButton *>(child); button && child->isVisible()) {
-                            foundFolder |= button->getButtonText() == "Choose Folder...";
-                            foundOrigin |= button->getButtonText().startsWith("Default start");
-                        }
+            const bool foundFolder = findVisible(*shot, [](Component &child) {
+                auto *button = dynamic_cast<TextButton *>(&child);
+                return button && button->getButtonText() == "Choose Folder...";
+            });
+            const bool foundOrigin = findVisible(*shot, [](Component &child) {
+                auto *button = dynamic_cast<TextButton *>(&child);
+                return button && button->getButtonText().startsWith("Default start");
+            });
             check(foundFolder && foundOrigin, "folder and default start on settings page");
             if (argc == 2) {
                 shot->setSize(740, 480);
@@ -603,13 +645,11 @@ int main(int argc, char **argv) {
                     button->onClick();
             check(!library->isVisible() && settingsButton->getButtonText() == "Back to Recordings",
                   "the recordings browser can open settings");
-            bool foundDeletePreference = false;
-            for (auto *parent : shot->getChildren())
-                if (parent->isVisible())
-                    for (auto *child : parent->getChildren())
-                        if (auto *button = dynamic_cast<ToggleButton *>(child);
-                            button && button->getButtonText() == "Don't ask before deleting recordings")
-                            foundDeletePreference = button->isVisible() && !button->getBounds().isEmpty();
+            const bool foundDeletePreference = findVisible(*shot, [](Component &child) {
+                auto *button = dynamic_cast<ToggleButton *>(&child);
+                return button && button->getButtonText() == "Don't ask before deleting recordings" &&
+                       !button->getBounds().isEmpty();
+            });
             check(foundDeletePreference, "deletion preference is visible in settings");
             settingsButton->onClick();
             check(library->isVisible(), "closing settings returns to the recordings browser");

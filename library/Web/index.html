@@ -1,50 +1,246 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: sketch-image:"><title>Sketch Tape Library</title><link rel="stylesheet" href="library.css"><link rel="stylesheet" href="editor/editor.css"></head><body>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: sketch-image:">
+<title>SketchTape Library</title>
+<link rel="stylesheet" href="library.css">
+<link rel="stylesheet" href="editor/editor.css">
+</head>
+<body>
 <section id="editorPage" hidden>
-<header id="editorHeader"><button type="button" id="editorBack">Back</button><h1>Recording editor</h1><button type="button" id="editorOpenLibrary">Open in Library</button><button type="button" id="editorReveal">Reveal in Finder</button></header>
-<div id="editorNotice" role="status" aria-live="polite"></div>
-<div id="editorBody">
-<section id="editorFields">
-<p id="editorMeta"></p>
-<div class="toolbar"><button type="button" id="editorPlay">Play</button><button type="button" id="editorAddVisual">Add Visual</button></div>
-<canvas id="editorWaveform" width="512" height="90" aria-label="Recording waveform"></canvas>
-<label>Title<input id="editorTitle"></label>
-<label>Description<textarea id="editorNotes" rows="6" placeholder="Recording description"></textarea></label>
-<label>Tags<input id="editorTags" placeholder="Tags, separated by commas"></label>
-<p id="editorSaveState" role="status">Saved</p>
-<div id="editorMarkers"></div>
-<section id="keyframePanel" hidden>
-<label>Video source<select id="keyframeSource"></select></label>
-<img id="keyframePreview" alt="Frame preview">
-<input id="keyframeScrub" type="range" min="0" max="1" step="0.01" value="0" aria-label="Video position">
-<p id="keyframeTime">0:00</p>
-<button type="button" id="keyframeSave" disabled>Save Keyframe</button>
+  <header id="editorHeader">
+    <button type="button" id="editorBack" aria-label="Back to library">Back</button>
+    <h1 id="editorHeading">Editor</h1>
+    <div class="toolbar" id="editorTransport" aria-label="Playback">
+      <button type="button" id="editorPlay" class="transport-btn" aria-label="Play"><span class="icon-play" aria-hidden="true"></span></button>
+      <button type="button" id="editorPause" class="transport-btn" aria-label="Pause"><span class="icon-pause" aria-hidden="true"></span></button>
+      <button type="button" id="editorStop" class="transport-btn" aria-label="Stop"><span class="icon-stop" aria-hidden="true"></span></button>
+      <span id="editorPosition" class="muted">0:00 / 0:00</span>
+    </div>
+    <button type="button" id="editorInfoToggle" aria-expanded="false" aria-controls="editorInfo">Info</button>
+    <button type="button" id="editorExport" aria-label="Export WAV">Export</button>
+    <button type="button" id="editorMore" aria-haspopup="menu" aria-expanded="false">More</button>
+  </header>
+  <div id="editorNotice" role="status" aria-live="polite"></div>
+  <div id="editorPlaybackHint" class="hint" hidden></div>
+  <div id="editorBody">
+    <div id="editorCanvasWrap">
+      <div id="editorToolbar" class="toolbar" role="toolbar" aria-label="Image tools" hidden>
+        <button type="button" data-tool="select" class="tool active" aria-pressed="true">Select</button>
+        <button type="button" data-tool="crop" class="tool" aria-pressed="false">Crop</button>
+        <button type="button" data-tool="rotate" class="tool" aria-pressed="false">Rotate</button>
+        <button type="button" data-tool="text" class="tool" aria-pressed="false">Text</button>
+        <button type="button" data-tool="draw" class="tool" aria-pressed="false">Draw</button>
+        <button type="button" data-tool="shape" class="tool" aria-pressed="false">Shapes</button>
+        <span class="spacer"></span>
+        <button type="button" id="editorTidy" hidden>Tidy layout</button>
+        <button type="button" id="editorUndo" aria-label="Undo">Undo</button>
+        <button type="button" id="editorRedo" aria-label="Redo">Redo</button>
+        <button type="button" id="editorZoomOut" aria-label="Zoom out">−</button>
+        <button type="button" id="editorZoomIn" aria-label="Zoom in">+</button>
+        <button type="button" id="editorFit" aria-label="Fit to window">Fit</button>
+      </div>
+      <div id="editorToolOptions" class="toolbar" hidden></div>
+      <div id="editorStage" tabindex="0" aria-label="Editing canvas">
+        <canvas id="editorWaveform" width="1024" height="180" aria-label="Recording waveform with markers"></canvas>
+        <div id="editorMarkerThumbs" aria-label="Images attached to markers"></div>
+        <div id="imageCanvas" hidden>
+          <div id="canvasViewport">
+            <div id="canvasWorld">
+              <img id="canvasImage" alt="Image being edited">
+              <div id="canvasObjects"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <section id="editorRecordingFields" class="compact-fields">
+        <label>Title<input id="editorTitle"></label>
+        <p id="editorSaveState" role="status">Saved</p>
+      </section>
+    </div>
+    <aside id="editorInfo" class="info-panel" hidden>
+      <h2>Info</h2>
+      <label>Description<textarea id="editorNotes" rows="5" placeholder="Recording or visual description"></textarea></label>
+      <label>Tags<input id="editorTags" placeholder="Tags, separated by commas"></label>
+      <label>Status<select id="editorStatus"><option>Unreviewed</option><option>Keep</option><option>Used</option><option>Archived</option></select></label>
+      <label class="check"><input id="editorFavorite" type="checkbox"> Favorite</label>
+      <details id="editorTechnical"><summary>Technical details</summary><pre id="editorMeta"></pre></details>
+      <div id="editorVisualList"></div>
+    </aside>
+  </div>
+  <dialog id="editorMoreMenu">
+    <form method="dialog">
+      <h2>Item actions</h2>
+      <div class="toolbar column">
+        <button type="submit" value="reveal">Reveal in Finder</button>
+        <button type="submit" value="repair">Restore original…</button>
+        <button type="submit" value="trash">Move to Trash…</button>
+        <button type="submit" value="cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="editorAddMenu">
+    <form method="dialog">
+      <h2>Add Visual</h2>
+      <div class="toolbar">
+        <button type="button" id="editorChooseVideo">Add Keyframe…</button>
+        <button type="button" id="editorImportImage">Import Image…</button>
+        <button value="cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <section id="keyframePanel" hidden>
+    <label>Video source<select id="keyframeSource"></select></label>
+    <img id="keyframePreview" alt="Frame preview">
+    <input id="keyframeScrub" type="range" min="0" max="1" step="0.01" value="0" aria-label="Video position">
+    <p id="keyframeTime">0:00</p>
+    <button type="button" id="keyframeSave" disabled>Save Keyframe</button>
+  </section>
 </section>
-</section>
-<section><h2>Visuals</h2><div id="editorVisuals"></div></section>
-</div>
-<dialog id="editorAddMenu"><form method="dialog"><h2>Add Visual</h2><div class="toolbar"><button type="button" id="editorChooseVideo">Add Keyframe…</button><button type="button" id="editorImportImage">Import Image…</button><button value="cancel">Cancel</button></div></form></dialog>
-</section>
+
 <div id="workspaceShell">
-<header><div><small>SKETCH TAPE</small><h1>Your recorded ideas.</h1></div><div class="toolbar"><button id="choose">Choose library…</button><button id="libraryTools">Library Tools</button><button id="refresh">Refresh index</button><button id="rebuild">Rebuild index</button></div></header>
-<div id="notice" role="status" aria-live="polite">Opening library…</div>
-<main><aside><h2>Library</h2><button id="all">All recordings</button><button id="favorites">Favorites</button><button id="allImages">Images</button><h2>Projects</h2><div id="projects"></div><button id="newProject">+ New project</button><h2>Collections</h2><div id="collections"></div><button id="newCollection">+ New collection</button><p id="root"></p><p id="storage"></p></aside>
-<section class="browser"><div class="view-toggle"><button id="viewRecordings" type="button">Recordings</button><button id="viewImages" type="button">Images</button></div><div class="toolbar"><input id="search" type="search" placeholder="Search recordings, descriptions, visuals, tags" aria-label="Search library"><select id="sort" aria-label="Sort"><option value="date">Newest first</option><option value="title">Title</option><option value="bytes">Largest first</option><option value="duration">Longest first</option></select></div>
-<h2 id="scope">All recordings</h2>
-<section id="projectNotes" hidden><h2>Project notes</h2><label>Description<textarea id="projectDescription" rows="3" placeholder="Notes about this project"></textarea></label><span id="projectSaveState" role="status"></span><button id="projectImages">Project images</button></section>
-<section id="imageSection" hidden aria-label="Image attachments"><div class="toolbar"><h2 id="imageHeading">Images</h2><select id="imageContext" aria-label="Image attachment context"><option value="">Choose a project or recording</option></select></div><div class="toolbar"><button id="captureImage">Capture Screenshot</button><button id="pasteImage">Paste Image</button><button id="addImage">Add Image…</button><button id="capturePrivacy" title="Open macOS Screen Recording privacy settings">Capture permissions…</button></div><label class="check"><input id="stripImageMetadata" type="checkbox">Remove imported EXIF/location metadata (store a full-resolution PNG)</label><div id="imageDrop" tabindex="0" role="region" aria-label="Paste or drop image attachments">Drop images here or press ⌘V. Originals stay at full resolution.</div><div class="toolbar"><input id="imageSearch" type="search" aria-label="Search images" placeholder="Search image captions, notes, tags, project or app"><button id="imageRefresh">Refresh images</button></div><p id="imageStatus" role="status" aria-live="polite"></p><div id="imageGallery" class="imageGallery"></div><div class="toolbar"><button id="imagePreviousPage">Previous images</button><button id="imageNextPage">Next images</button></div><p id="imageStorage"></p></section>
-<section id="recordingsSection"><div class="toolbar bulk" hidden id="bulkToolbar"><button id="selectAll">Select page</button><button id="clearSelection">Clear</button><select id="bulkAction" aria-label="Bulk action"><option value="">Selected recordings…</option><option value="favorite">Favorite</option><option value="unfavorite">Remove favorite</option><option value="tag">Add tag</option><option value="project">Assign project</option><option value="collection">Add to collection</option><option value="export">Export WAV copies</option><option value="aac">Export AAC 256 kbps copies</option><option value="archive">Archive losslessly (WavPack)</option></select><button id="applyBulk">Apply</button><button id="exitSelect" type="button">Done</button></div>
-<div class="toolbar"><button id="enterSelect" type="button">Select</button></div>
-<div class="tableWrap"><table><thead><tr><th aria-label="Select"></th><th>Recording</th><th>Project / Track</th><th>Duration</th><th>Size</th></tr></thead><tbody id="rows"></tbody></table></div><div id="searchHits" hidden></div><div class="toolbar"><button id="previous">Previous page</button><span id="page"></span><button id="next">Next page</button></div>
-</section>
-<section id="toolsSection" hidden><h2>Jobs</h2><div id="jobs"></div><p id="toolsStorage"></p></section>
-<section id="collectionDetails" hidden><h2>Collection order</h2><p>Use the arrows to reorder complete recordings. Missing recordings remain in the collection.</p><ol id="members"></ol><button id="music">Export collection to Music…</button><button id="renameCollection">Edit collection</button><button id="deleteCollection">Delete collection</button></section>
-</section>
-<section class="details"><p id="noSelection">Select a recording to open the shared editor.</p><div id="detail" hidden>
-<details id="moreDetails"><summary>More</summary><p id="technical"></p><label class="check"><input id="favorite" type="checkbox"> Favorite</label><label>Status<select id="status"><option>Unreviewed</option><option>Keep</option><option>Used</option><option>Archived</option></select></label><div class="toolbar"><button id="reveal">Reveal in Finder</button><button id="export">Export WAV</button><button id="openEditor" type="button">Open Editor</button></div></details>
-<div class="toolbar"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button></div><canvas id="waveform" width="512" height="90" aria-label="Recording waveform; click to seek"></canvas><input id="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Playback position"><p id="position">0:00</p>
-<label>Title<input id="title"></label><label>Notes<textarea id="notes" rows="5"></textarea></label><label>Tags, separated by commas<input id="tags"></label><p id="saveState" role="status"></p>
-<h2>Markers</h2><div id="markers"></div><h2>Ideas</h2><div id="ideas"></div></div></section></main>
+  <header class="app-header">
+    <div>
+      <small>SKETCHTAPE</small>
+      <h1>Library</h1>
+    </div>
+    <nav class="page-nav" aria-label="Primary">
+      <button type="button" id="navLibrary" class="nav active" aria-current="page">Library</button>
+      <button type="button" id="navSearch" class="nav">Search</button>
+      <button type="button" id="navSettings" class="nav">Settings</button>
+    </nav>
+    <div class="toolbar">
+      <button type="button" id="choose">Choose library…</button>
+      <button type="button" id="addImage" aria-label="Add image">Add Image…</button>
+      <button type="button" id="pasteImage" aria-label="Paste image">Paste Image</button>
+      <button type="button" id="captureImage" aria-label="Capture screenshot">Capture</button>
+    </div>
+  </header>
+  <div id="notice" role="status" aria-live="polite">Opening library…</div>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+
+  <section id="libraryPage" class="page">
+    <aside id="sidebar" class="sidebar">
+      <button type="button" id="sidebarToggle" aria-expanded="true" aria-controls="sidebarBody">Sidebar</button>
+      <div id="sidebarBody">
+        <h2>Browse</h2>
+        <button type="button" id="filterRecent" class="side-btn">Recent</button>
+        <button type="button" id="filterFavorites" class="side-btn">Favorites</button>
+        <h2>Type</h2>
+        <div class="filter-row" role="group" aria-label="Library type">
+          <button type="button" id="filterAll" class="chip active" aria-pressed="true">All</button>
+          <button type="button" id="filterRecordings" class="chip" aria-pressed="false">Recordings</button>
+          <button type="button" id="filterImages" class="chip" aria-pressed="false">Images</button>
+        </div>
+        <h2>Projects</h2>
+        <div id="projects"></div>
+        <button type="button" id="newProject">+ New project</button>
+        <h2>Collections</h2>
+        <div id="collections"></div>
+        <button type="button" id="newCollection">+ New collection</button>
+      </div>
+    </aside>
+    <section class="browser" id="libraryBrowser">
+      <div class="browser-bar">
+        <h2 id="scope">All</h2>
+        <div class="toolbar">
+          <button type="button" id="viewGrid" class="chip active" aria-pressed="true">Grid</button>
+          <button type="button" id="viewList" class="chip" aria-pressed="false">List</button>
+          <select id="sort" aria-label="Sort">
+            <option value="date">Newest first</option>
+            <option value="title">Title</option>
+            <option value="bytes">Largest first</option>
+            <option value="duration">Longest first</option>
+          </select>
+        </div>
+      </div>
+      <div id="bulkToolbar" class="toolbar bulk" hidden>
+        <span id="bulkCount">0 selected</span>
+        <select id="bulkAction" aria-label="Bulk action">
+          <option value="">Actions…</option>
+          <option value="favorite">Favorite</option>
+          <option value="unfavorite">Remove favorite</option>
+          <option value="tag">Add tag</option>
+          <option value="project">Assign project</option>
+          <option value="collection">Add to collection</option>
+          <option value="export">Export WAV copies</option>
+          <option value="aac">Export AAC 256 kbps copies</option>
+          <option value="archive">Archive losslessly (WavPack)</option>
+        </select>
+        <button type="button" id="applyBulk">Apply</button>
+        <button type="button" id="clearSelection">Clear</button>
+      </div>
+      <div id="libraryGrid" class="library-grid" tabindex="0" aria-label="Library items" role="listbox" aria-multiselectable="true"></div>
+      <div class="toolbar">
+        <button type="button" id="previous">Previous page</button>
+        <span id="page"></span>
+        <button type="button" id="next">Next page</button>
+      </div>
+      <section id="collectionDetails" hidden>
+        <h2>Collection order</h2>
+        <ol id="members"></ol>
+        <button type="button" id="music">Export collection to Music…</button>
+        <button type="button" id="renameCollection">Edit collection</button>
+        <button type="button" id="deleteCollection">Delete collection</button>
+      </section>
+    </section>
+  </section>
+
+  <section id="searchPage" class="page" hidden>
+    <div class="search-shell">
+      <label class="search-field">
+        <span class="visually-hidden">Search library</span>
+        <input id="search" type="search" placeholder="Search recordings, images, notes, projects, and tags" aria-label="Search library">
+      </label>
+      <div class="toolbar filters">
+        <select id="searchType" aria-label="Type filter">
+          <option value="">All types</option>
+          <option value="recording">Recordings</option>
+          <option value="visual">Images</option>
+        </select>
+        <select id="searchProject" aria-label="Project filter"><option value="">All projects</option></select>
+        <label class="check"><input id="searchFavorites" type="checkbox"> Favorites</label>
+      </div>
+      <div id="searchHits" class="search-results" role="list"></div>
+    </div>
+  </section>
+
+  <section id="settingsPage" class="page" hidden>
+    <div class="settings-shell">
+      <h2>Library</h2>
+      <p id="root" class="muted"></p>
+      <p id="storage" class="muted"></p>
+      <p id="imageStorage" class="muted"></p>
+      <div class="toolbar">
+        <button type="button" id="refresh">Refresh index</button>
+        <button type="button" id="rebuild">Rebuild index</button>
+      </div>
+      <h2>Import</h2>
+      <label class="check"><input id="stripImageMetadata" type="checkbox"> Remove imported EXIF/location metadata</label>
+      <p class="muted">Screen Recording permission is requested only when you use Capture.</p>
+      <button type="button" id="capturePrivacy">Capture permissions…</button>
+      <h2>Jobs</h2>
+      <div id="jobs"></div>
+      <section id="toolsSection"></section>
+    </div>
+  </section>
 </div>
-<dialog id="editDialog"><form method="dialog"><h2 id="dialogTitle"></h2><div id="dialogFields"></div><div class="toolbar"><button value="cancel">Cancel</button><button value="ok">Save</button></div></form></dialog>
-<dialog id="imageViewer" aria-label="Image viewer"><header><h2 id="viewerHeading">Image</h2><button id="closeImageViewer">Close</button></header><div class="toolbar"><button id="previousImage">Previous image</button><button id="nextImage">Next image</button><button id="fitImage">Fit</button><button id="actualImage">100%</button><button id="zoomOutImage">−</button><button id="zoomInImage">+</button><span id="imageZoom"></span><button id="openOriginalImage">Open original</button><button id="revealOriginalImage">Reveal in Finder</button><button id="copyOriginalImage">Copy image</button></div><div class="viewerBody"><div id="imageViewport" tabindex="0" aria-label="Full resolution image; drag to pan"><img id="fullImage" alt="Full-resolution attachment"></div><section class="imageInspector"><label>Title<input id="imageTitle"></label><label>Caption<textarea id="imageCaption" rows="3"></textarea></label><label>Notes<textarea id="imageNotes" rows="3"></textarea></label><label>Tags, separated by commas<input id="imageTags"></label><p id="imageSaveState" role="status"></p><p id="imageProperties"></p><h2>Associations</h2><div id="imageAssociations"></div><button id="linkImage">Add association…</button><button id="repairImage">Restore missing original…</button><button id="trashImage">Move Image to Trash…</button></section></div></dialog>
-<script src="library.js"></script><script src="images.js"></script><script src="editor/editor.js"></script></body></html>
+
+<dialog id="editDialog">
+  <form method="dialog">
+    <h2 id="dialogTitle"></h2>
+    <div id="dialogFields"></div>
+    <div class="toolbar">
+      <button value="cancel">Cancel</button>
+      <button value="ok">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="library.js"></script>
+<script src="images.js"></script>
+<script src="editor/editor.js"></script>
+</body>
+</html>

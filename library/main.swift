@@ -144,6 +144,71 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         let data = try? JSONSerialization.data(withJSONObject: value, options: [])
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
     }
+    func chooseExportDestination(_ completion: @escaping (URL?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Export Here"
+        panel.message = "Choose a folder for the exported audio files"
+        panel.beginSheetModal(for: window) { response in
+            completion(response == .OK ? panel.url : nil)
+        }
+    }
+    func revealExportedPaths(_ paths: [String]) {
+        let urls = paths.filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+    func dispatchNative(operation: String, arguments: [String: Any], replyHandler: @escaping (Any?, String?) -> Void) {
+        let libraryRoot = root
+        let catalogPath = sketch_catalog_path(libraryRoot.path).map { path -> String in
+            defer { sketch_catalog_path_free(path) }
+            return String(cString: path)
+        } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sketch Tape/Catalogs/unknown.sqlite").path
+        var native: [String: Any] = ["version": 1, "operation": operation, "arguments": arguments]
+        if operation == "play" { native["operation"] = "getPlaybackAsset" }
+        if operation == "revealInFinder" { native["operation"] = "getRevealAsset" }
+        if operation == "saveRecordingFields" { native["operation"] = "updateRecordingMetadata" }
+        if operation == "saveVisualFields" { native["operation"] = "updateImageMetadata" }
+        let queue = ["getJobs", "cancelJob"].contains(operation) ? statusWorker : ["executeJob", "exportCollectionToMusic", "archiveLossless", "exportAAC", "exportWave", "play"].contains(operation) ? jobWorker : worker
+        queue.async {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: native)
+                let json = String(decoding: data, as: UTF8.self)
+                guard let result = sketch_library_request(libraryRoot.path, catalogPath, json) else { throw NSError(domain: "Library", code: 1) }
+                let responseData = Data(bytes: result, count: strlen(result)); sketch_library_free(result)
+                guard let response = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else { throw NSError(domain: "Library", code: 2) }
+                if operation == "createJob", let jobID = response["jobId"] as? String {
+                    self.jobWorker.async {
+                        let job: [String: Any] = ["version": 1, "operation": "executeJob", "arguments": ["id": jobID]]
+                        guard let data = try? JSONSerialization.data(withJSONObject: job),
+                              let result = sketch_library_request(libraryRoot.path, catalogPath, String(decoding: data, as: UTF8.self)) else { return }
+                        defer { sketch_library_free(result) }
+                        guard let finished = try? JSONSerialization.jsonObject(with: Data(bytes: result, count: strlen(result))) as? [String: Any],
+                              let jobInfo = finished["job"] as? [String: Any] else { return }
+                        let paths = ((jobInfo["items"] as? [[String: Any]]) ?? []).compactMap { $0["exportPath"] as? String }
+                        DispatchQueue.main.async { self.revealExportedPaths(paths) }
+                    }
+                }
+                DispatchQueue.main.async {
+                    if let error = response["error"] as? String { replyHandler(nil, error); return }
+                    if operation == "play", let path = response["path"] as? String {
+                        do {
+                            self.stopPlayback()
+                            let folder = response["folder"] as? String ?? URL(fileURLWithPath: path).deletingLastPathComponent().path
+                            self.playbackLease = Darwin.open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                            guard self.playbackLease >= 0, flock(self.playbackLease, LOCK_SH | LOCK_NB) == 0 else { self.stopPlayback(); throw NSError(domain: "Recording is being managed; retry playback", code: 1) }
+                            self.player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)); self.player?.play(); replyHandler(["playing": true, "position": 0.0, "duration": self.player?.duration ?? 0, "finalized": true], nil)
+                        }
+                        catch { self.stopPlayback(); replyHandler(nil, error.localizedDescription) }
+                    } else if operation == "revealInFinder" || operation == "exportWave" || operation == "exportAAC", let path = response["path"] as? String {
+                        self.revealExportedPaths([path]); replyHandler(["completed": true, "path": path], nil)
+                    } else { replyHandler(response, nil) }
+                }
+            } catch { DispatchQueue.main.async { replyHandler(nil, error.localizedDescription) } }
+        }
+    }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(action.request.url?.standardizedFileURL == webRoot.appendingPathComponent("index.html").standardizedFileURL ? .allow : .cancel)
     }
@@ -175,8 +240,19 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             let state: [String: Any] = ["position": player?.currentTime ?? 0, "duration": player?.duration ?? 0, "playing": (player?.isPlaying ?? false) as Bool]
             replyHandler(state, nil); return
         }
-        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction"]
+        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction", "getImageCanvas", "saveImageCanvas"]
         guard allowed.contains(operation) else { replyHandler(nil, "Unsupported operation"); return }
+        if operation == "exportWave" || operation == "exportAAC" ||
+            (operation == "createJob" && ["exportWave", "exportAAC"].contains(arguments["jobOperation"] as? String ?? "")) {
+            chooseExportDestination { destination in
+                guard let destination else { replyHandler(["cancelled": true], nil); return }
+                var args = arguments
+                args.removeValue(forKey: "destinationDirectory")
+                args["destinationDirectory"] = destination.path
+                self.dispatchNative(operation: operation, arguments: args, replyHandler: replyHandler)
+            }
+            return
+        }
         if operation == "editorContext" {
             replyHandler(["root": root.path, "recordingId": selected, "visualId": pendingVisual, "generation": 1, "route": pendingRoute.isEmpty ? "library" : pendingRoute, "capabilities": ["screenshot": true, "chooseVideo": true, "openInLibrary": false, "host": "library"]], nil)
             return
@@ -197,10 +273,20 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                 return
             }
             if action == "play" || action == "pause" || action == "resume" || action == "stop" || action == "seek" {
+                if action == "play" || action == "resume" {
+                    if let player, !player.isPlaying {
+                        player.play()
+                        replyHandler(["position": player.currentTime, "duration": player.duration, "playing": true], nil)
+                        return
+                    }
+                    if player == nil || action == "play" {
+                        let id = arguments["id"] as? String ?? selected
+                        dispatchNative(operation: "play", arguments: ["id": id], replyHandler: replyHandler)
+                        return
+                    }
+                }
                 switch action {
                 case "pause": player?.pause()
-                case "resume", "play":
-                    if let player, !player.isPlaying { player.play() }
                 case "stop": stopPlayback()
                 case "seek":
                     if let seconds = arguments["seconds"] as? Double, seconds.isFinite {
@@ -228,6 +314,7 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         }
         if operation == "loadEditor" {
             let id = arguments["id"] as? String ?? selected
+            if !id.isEmpty { selected = id }
             worker.async {
                 do {
                     let recording = try self.nativeRequest("getRecording", ["id": id], root: self.root)
@@ -250,47 +337,9 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             }
             return
         }
-        let libraryRoot = root
-        let catalogPath = sketch_catalog_path(libraryRoot.path).map { path -> String in
-            defer { sketch_catalog_path_free(path) }
-            return String(cString: path)
-        } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Sketch Tape/Catalogs/unknown.sqlite").path
-        var native = body
-        if operation == "play" { native["operation"] = "getPlaybackAsset" }
-        if operation == "revealInFinder" { native["operation"] = "getRevealAsset" }
-        if operation == "saveRecordingFields" { native["operation"] = "updateRecordingMetadata" }
-        if operation == "saveVisualFields" { native["operation"] = "updateImageMetadata" }
-        let queue = ["getJobs", "cancelJob"].contains(operation) ? statusWorker : ["executeJob", "exportCollectionToMusic", "archiveLossless", "exportAAC", "exportWave", "play"].contains(operation) ? jobWorker : worker
-        queue.async {
-            do {
-                let data = try JSONSerialization.data(withJSONObject: native)
-                let json = String(decoding: data, as: UTF8.self)
-                guard let result = sketch_library_request(libraryRoot.path, catalogPath, json) else { throw NSError(domain: "Library", code: 1) }
-                let responseData = Data(bytes: result, count: strlen(result)); sketch_library_free(result)
-                guard let response = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else { throw NSError(domain: "Library", code: 2) }
-                if operation == "createJob", let jobID = response["jobId"] as? String {
-                    self.jobWorker.async {
-                        let job: [String: Any] = ["version": 1, "operation": "executeJob", "arguments": ["id": jobID]]
-                        if let data = try? JSONSerialization.data(withJSONObject: job), let result = sketch_library_request(libraryRoot.path, catalogPath, String(decoding: data, as: UTF8.self)) { sketch_library_free(result) }
-                    }
-                }
-                DispatchQueue.main.async {
-                    if let error = response["error"] as? String { replyHandler(nil, error); return }
-                    if operation == "play", let path = response["path"] as? String {
-                        do {
-                            self.stopPlayback()
-                            let folder = response["folder"] as? String ?? URL(fileURLWithPath: path).deletingLastPathComponent().path
-                            self.playbackLease = Darwin.open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                            guard self.playbackLease >= 0, flock(self.playbackLease, LOCK_SH | LOCK_NB) == 0 else { self.stopPlayback(); throw NSError(domain: "Recording is being managed; retry playback", code: 1) }
-                            self.player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)); self.player?.play(); replyHandler(["playing": true], nil)
-                        }
-                        catch { self.stopPlayback(); replyHandler(nil, error.localizedDescription) }
-                    } else if operation == "revealInFinder" || operation == "exportWave" || operation == "exportAAC", let path = response["path"] as? String {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); replyHandler(["completed": true], nil)
-                    } else { replyHandler(response, nil) }
-                }
-            } catch { DispatchQueue.main.async { replyHandler(nil, error.localizedDescription) } }
-        }
+        var args = arguments
+        args.removeValue(forKey: "destinationDirectory")
+        dispatchNative(operation: operation, arguments: args, replyHandler: replyHandler)
     }
 }
 #if IMAGE_CLIPBOARD_TESTS

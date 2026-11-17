@@ -90,12 +90,22 @@ void sketch_catalog_path_free(char *s) { free(s); }
              visualId:(NSString *)visualId
                anchor:(NSDictionary *)anchor
           capabilities:(NSDictionary *)capabilities {
-    _libraryRoot = [root copy];
-    _recordingId = [recordingId copy] ?: @"";
-    _visualId = [visualId copy] ?: @"";
+    NSString *nextRoot = root ?: @"";
+    NSString *nextRecording = recordingId ?: @"";
+    NSString *nextVisual = visualId ?: @"";
+    const BOOL changed = ![(_libraryRoot ?: @"") isEqualToString:nextRoot] ||
+                         ![(_recordingId ?: @"") isEqualToString:nextRecording] ||
+                         ![(_visualId ?: @"") isEqualToString:nextVisual];
+    _libraryRoot = [nextRoot copy];
+    _recordingId = [nextRecording copy];
+    _visualId = [nextVisual copy];
     _anchor = [anchor copy] ?: @{};
     _capabilities = [capabilities copy] ?: @{};
-    _contextGeneration += 1;
+    if (changed)
+        _contextGeneration += 1;
+    [self pushEditorContext];
+}
+- (void)pushEditorContext {
     NSString *script = [NSString stringWithFormat:
         @"window.applyEditorContext && window.applyEditorContext(%@)",
         encodeJSON([self editorContextDictionary]) ?: @"{}"];
@@ -168,6 +178,12 @@ void sketch_catalog_path_free(char *s) { free(s); }
     }
     return parsed;
 }
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    if (_libraryRoot.length)
+        [self pushEditorContext];
+}
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -215,7 +231,8 @@ void sketch_catalog_path_free(char *s) { free(s); }
         @"createJob", @"getJobs", @"cancelJob", @"executeJob", @"refresh", @"rebuild", @"listRecordings",
         @"getRecording", @"getWaveform", @"updateRecordingMetadata", @"getMarkers", @"listProjects", @"saveProject",
         @"listCollections", @"saveCollection", @"deleteCollection", @"getStorageStatistics", @"archiveLossless",
-        @"exportAAC", @"play", @"revealInFinder", @"exportWave", @"enrollRecording", @"context"
+        @"exportAAC", @"play", @"revealInFinder", @"exportWave", @"enrollRecording", @"context", @"getImageCanvas",
+        @"saveImageCanvas"
     ]];
     if ([operation isEqual:@"context"]) {
         replyHandler(@{
@@ -435,4 +452,68 @@ void sketch_workspace_set_action_handler(SketchWorkspaceHandle handle, SketchWor
 }
 void *sketch_workspace_nsview(SketchWorkspaceHandle handle) {
     return handle;
+}
+
+@interface SketchKeyCapture : NSObject
+@property (nonatomic, strong) id monitor;
+@property (nonatomic, assign) SketchKeyCaptureFn function;
+@property (nonatomic, assign) void *context;
+@end
+@implementation SketchKeyCapture
+@end
+
+static int sketchCapturedKeyCode(NSEvent *event) {
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 0)
+        return 0;
+    unichar key = [chars characterAtIndex:0];
+    if (key == 0x19)
+        key = '\t';
+    else if (key == 0x03)
+        key = '\r';
+    else if (key >= 'a' && key <= 'z')
+        key = (unichar)(key - 'a' + 'A');
+    return (int)key;
+}
+
+void *sketch_key_capture_begin(SketchKeyCaptureFn function, void *context) {
+    SketchKeyCapture *capture = [SketchKeyCapture new];
+    capture.function = function;
+    capture.context = context;
+    __weak SketchKeyCapture *weakCapture = capture;
+    capture.monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                             handler:^NSEvent *(NSEvent *event) {
+                                                                 SketchKeyCapture *strong = weakCapture;
+                                                                 if (strong == nil || strong.function == nullptr)
+                                                                     return event;
+                                                                 const int keyCode = sketchCapturedKeyCode(event);
+                                                                 if (keyCode == 0)
+                                                                     return event;
+                                                                 NSEventModifierFlags flags = event.modifierFlags;
+                                                                 int modifiers = 0;
+                                                                 if (flags & NSEventModifierFlagCommand)
+                                                                     modifiers |= 1;
+                                                                 if (flags & NSEventModifierFlagShift)
+                                                                     modifiers |= 2;
+                                                                 if (flags & NSEventModifierFlagOption)
+                                                                     modifiers |= 4;
+                                                                 if (flags & NSEventModifierFlagControl)
+                                                                     modifiers |= 8;
+                                                                 NSString *typed = event.characters;
+                                                                 unsigned text = typed.length ? [typed characterAtIndex:0] : 0;
+                                                                 if (keyCode >= 0xF700)
+                                                                     text = 0;
+                                                                 return strong.function(strong.context, keyCode, modifiers, text) ? nil : event;
+                                                             }];
+    return (__bridge_retained void *)capture;
+}
+void sketch_key_capture_end(void *token) {
+    if (!token)
+        return;
+    SketchKeyCapture *capture = (__bridge_transfer SketchKeyCapture *)token;
+    if (capture.monitor)
+        [NSEvent removeMonitor:capture.monitor];
+    capture.monitor = nil;
+    capture.function = nullptr;
+    capture.context = nullptr;
 }

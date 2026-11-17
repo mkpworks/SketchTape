@@ -78,9 +78,13 @@ final class AttachmentController: NSObject, WKURLSchemeHandler {
         do { files = try sources(board) } catch { announce(nil, error.localizedDescription); return }
         let root = app.root
         app.web.evaluateJavaScript("window.imagePasteContext && window.imagePasteContext()") { value, error in
-            guard let arguments = value as? [String: Any], arguments["target"] is [String: Any] else {
+            var arguments = value as? [String: Any] ?? [:]
+            if arguments["target"] == nil {
+                arguments["target"] = ["type": "library", "id": "recent", "recordingId": ""]
+            }
+            guard arguments["target"] is [String: Any] else {
                 for (url, _, temporary) in files where temporary { try? FileManager.default.removeItem(at: url) }
-                self.announce(nil, "Select a project, recording, marker or Idea before attaching an image."); return
+                self.announce(nil, "Could not determine an import destination."); return
             }
             self.importFiles(files, arguments: arguments, root: root, source: source) { response, message in self.announce(response, message) }
         }

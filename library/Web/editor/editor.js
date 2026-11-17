@@ -3,42 +3,330 @@
   const $ = (id) => document.getElementById(id);
   const api = (operation, args = {}) =>
     window.webkit.messageHandlers.library.postMessage({ version: 1, operation, arguments: args });
-  const duration = (n) => `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, '0')}`;
+  const duration = window.libraryDuration || ((n) => `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, '0')}`);
+  const humanTitle = window.libraryHumanTitle || ((item) => item.title || 'Untitled');
+  const associationLabel = window.libraryAssociationLabel || (() => '');
+
   let editorContext = null;
   let recording = null;
   let visuals = [];
   let markers = [];
   let ideas = [];
+  let activeImage = null;
+  let mode = 'recording'; // recording | image | board
   let dirty = false;
   let saveTimer = null;
   let saveChain = Promise.resolve();
-  let visualDirty = {};
-  let visualTimers = {};
-  let visualChains = {};
   let loadGeneration = 0;
   let playing = false;
+  let tool = 'select';
+  let zoom = 1;
+  let canvasDoc = null;
+  let undoStack = [];
+  let redoStack = [];
+  let selectedObjectId = null;
+  let placementMode = 'tidy'; // tidy | free
+  let boardImages = [];
+  let panState = null;
+  let drawPath = null;
 
   function notice(text, error = false) {
     const el = $('editorNotice');
     if (!el) return;
-    el.textContent = text;
+    el.textContent = text || '';
     el.classList.toggle('error', !!error);
   }
 
-  function patch() {
+  function setInfoOpen(open) {
+    $('editorInfo').hidden = !open;
+    $('editorBody').classList.toggle('info-closed', !open);
+    $('editorInfoToggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function setTool(next) {
+    tool = next;
+    for (const btn of document.querySelectorAll('#editorToolbar .tool')) {
+      const on = btn.dataset.tool === tool;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    const options = $('editorToolOptions');
+    if (tool === 'text') {
+      options.hidden = false;
+      options.replaceChildren();
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.textContent = 'Add text';
+      add.onclick = () => addObject({ type: 'text', text: 'Text', x: 40, y: 40, w: 160, h: 36 });
+      options.append(add);
+    } else if (tool === 'shape') {
+      options.hidden = false;
+      options.replaceChildren();
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.textContent = 'Add rectangle';
+      add.onclick = () => addObject({ type: 'shape', shape: 'rect', x: 60, y: 60, w: 120, h: 80 });
+      options.append(add);
+    } else if (tool === 'rotate') {
+      options.hidden = false;
+      options.replaceChildren();
+      const left = document.createElement('button');
+      left.type = 'button'; left.textContent = 'Rotate −90°';
+      left.onclick = () => rotateCanvas(-90);
+      const right = document.createElement('button');
+      right.type = 'button'; right.textContent = 'Rotate 90°';
+      right.onclick = () => rotateCanvas(90);
+      options.append(left, right);
+    } else if (tool === 'crop') {
+      options.hidden = false;
+      options.replaceChildren();
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.textContent = 'Inset crop 10%';
+      apply.onclick = () => {
+        if (!canvasDoc) return;
+        pushUndo();
+        const img = $('canvasImage');
+        const w = img?.naturalWidth || 1000, h = img?.naturalHeight || 1000;
+        canvasDoc.crop = { x: w * 0.1, y: h * 0.1, w: w * 0.8, h: h * 0.8 };
+        applyImageTransform();
+        scheduleCanvasSave();
+      };
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.textContent = 'Clear crop';
+      clear.onclick = () => {
+        if (!canvasDoc) return;
+        pushUndo();
+        canvasDoc.crop = null;
+        applyImageTransform();
+        scheduleCanvasSave();
+      };
+      options.append(apply, clear);
+    } else {
+      options.hidden = true;
+      options.replaceChildren();
+    }
+  }
+
+  function pushUndo() {
+    if (!canvasDoc) return;
+    undoStack.push(JSON.stringify(canvasDoc));
+    if (undoStack.length > 50) undoStack.shift();
+    redoStack = [];
+  }
+
+  function emptyCanvas(imageId) {
+    return {
+      version: 1,
+      imageId: imageId || '',
+      placement: 'tidy',
+      rotation: 0,
+      crop: null,
+      objects: [],
+      board: [],
+    };
+  }
+
+  function addObject( partial) {
+    if (!canvasDoc) return;
+    pushUndo();
+    placementMode = 'free';
+    canvasDoc.placement = 'free';
+    const obj = { id: crypto.randomUUID(), ...partial };
+    canvasDoc.objects.push(obj);
+    selectedObjectId = obj.id;
+    renderCanvasObjects();
+    scheduleCanvasSave();
+  }
+
+  function rotateCanvas(degrees) {
+    if (!canvasDoc) return;
+    pushUndo();
+    canvasDoc.rotation = ((canvasDoc.rotation || 0) + degrees + 360) % 360;
+    applyImageTransform();
+    scheduleCanvasSave();
+  }
+
+  function applyImageTransform() {
+    const img = $('canvasImage');
+    if (!img) return;
+    img.style.transform = `rotate(${canvasDoc?.rotation || 0}deg)`;
+    if (canvasDoc?.crop) {
+      const c = canvasDoc.crop;
+      img.style.clipPath = `inset(${c.y}px ${Math.max(0, (img.naturalWidth || 0) - c.x - c.w)}px ${Math.max(0, (img.naturalHeight || 0) - c.y - c.h)}px ${c.x}px)`;
+    } else {
+      img.style.clipPath = '';
+    }
+  }
+
+  function tidyBoard() {
+    if (!canvasDoc) return;
+    pushUndo();
+    const gap = 24;
+    let x = 16, y = 16, rowH = 0, maxW = $('canvasViewport').clientWidth || 800;
+    canvasDoc.board = (canvasDoc.board || []).map((item) => {
+      const w = item.w || 220;
+      const h = item.h || 160;
+      if (x + w > maxW && x > 16) { x = 16; y += rowH + gap; rowH = 0; }
+      const placed = { ...item, x, y, w, h };
+      x += w + gap;
+      rowH = Math.max(rowH, h);
+      return placed;
+    });
+    canvasDoc.placement = 'tidy';
+    placementMode = 'tidy';
+    renderBoard();
+    scheduleCanvasSave();
+  }
+
+  function renderCanvasObjects() {
+    const layer = $('canvasObjects');
+    if (!layer || !canvasDoc) return;
+    layer.replaceChildren(...(canvasDoc.objects || []).map((obj) => {
+      const el = document.createElement('div');
+      el.className = `canvas-object ${obj.type}${selectedObjectId === obj.id ? ' selected' : ''}`;
+      el.style.left = `${obj.x}px`;
+      el.style.top = `${obj.y}px`;
+      el.style.width = `${obj.w}px`;
+      el.style.height = `${obj.h}px`;
+      el.dataset.id = obj.id;
+      if (obj.type === 'text') {
+        el.contentEditable = selectedObjectId === obj.id ? 'true' : 'false';
+        el.textContent = obj.text || '';
+        el.ondblclick = () => { selectedObjectId = obj.id; el.contentEditable = 'true'; el.focus(); };
+        el.oninput = () => { obj.text = el.textContent; scheduleCanvasSave(); };
+      }
+      if (obj.type === 'shape') el.classList.add('shape');
+      const handle = document.createElement('div');
+      handle.className = 'handle';
+      el.append(handle);
+      el.onpointerdown = (e) => {
+        if (tool !== 'select' && tool !== 'text') return;
+        if (e.target === handle) return startResize(obj, e);
+        startDrag(obj, e);
+      };
+      return el;
+    }));
+  }
+
+  function startDrag(obj, e) {
+    e.preventDefault();
+    selectedObjectId = obj.id;
+    placementMode = 'free';
+    canvasDoc.placement = 'free';
+    pushUndo();
+    const startX = e.clientX, startY = e.clientY, ox = obj.x, oy = obj.y;
+    const move = (ev) => {
+      obj.x = ox + (ev.clientX - startX) / zoom;
+      obj.y = oy + (ev.clientY - startY) / zoom;
+      renderCanvasObjects();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      scheduleCanvasSave();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    renderCanvasObjects();
+  }
+
+  function startResize(obj, e) {
+    e.preventDefault(); e.stopPropagation();
+    pushUndo();
+    const startX = e.clientX, startY = e.clientY, ow = obj.w, oh = obj.h;
+    const move = (ev) => {
+      obj.w = Math.max(24, ow + (ev.clientX - startX) / zoom);
+      obj.h = Math.max(18, oh + (ev.clientY - startY) / zoom);
+      renderCanvasObjects();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      scheduleCanvasSave();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+
+  function renderBoard() {
+    const world = $('canvasWorld');
+    if (!world || !canvasDoc?.board?.length) return;
+    // Board mode reuses canvasObjects overlay for multiple images.
+    const layer = $('canvasObjects');
+    layer.replaceChildren(...canvasDoc.board.map((item) => {
+      const el = document.createElement('div');
+      el.className = `canvas-object${selectedObjectId === item.id ? ' selected' : ''}`;
+      el.style.left = `${item.x}px`;
+      el.style.top = `${item.y}px`;
+      el.style.width = `${item.w}px`;
+      el.style.height = `${item.h}px`;
+      const img = document.createElement('img');
+      img.alt = item.title || 'Image';
+      img.src = `sketch-image://image/${encodeURIComponent(item.id)}/display`;
+      img.style.width = '100%';
+      img.style.height = '100%';
+      img.style.objectFit = 'contain';
+      el.append(img);
+      el.onpointerdown = (e) => {
+        selectedObjectId = item.id;
+        if (canvasDoc.placement !== 'free') {
+          canvasDoc.placement = 'free';
+          placementMode = 'free';
+        }
+        pushUndo();
+        const startX = e.clientX, startY = e.clientY, ox = item.x, oy = item.y;
+        const move = (ev) => {
+          item.x = ox + (ev.clientX - startX) / zoom;
+          item.y = oy + (ev.clientY - startY) / zoom;
+          renderBoard();
+        };
+        const up = () => {
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+          scheduleCanvasSave();
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+      };
+      el.ondblclick = () => openImageEditor(item.id);
+      return el;
+    }));
+    $('canvasImage').hidden = true;
+    $('editorTidy').hidden = false;
+  }
+
+  let canvasSaveTimer = null;
+  function scheduleCanvasSave() {
+    clearTimeout(canvasSaveTimer);
+    canvasSaveTimer = setTimeout(() => saveCanvas().catch((e) => notice(String(e), true)), 400);
+  }
+
+  async function saveCanvas() {
+    if (!activeImage || !canvasDoc) return;
+    await api('saveImageCanvas', {
+      id: activeImage.id,
+      revision: activeImage.revision,
+      canvas: canvasDoc,
+    });
+  }
+
+  function patchRecording() {
     return {
       title: $('editorTitle').value,
       notes: $('editorNotes').value,
       tags: [...new Set($('editorTags').value.split(',').map((v) => v.trim()).filter(Boolean))],
+      favorite: $('editorFavorite')?.checked || false,
+      status: $('editorStatus')?.value || 'Unreviewed',
     };
   }
 
   async function flushRecording() {
     clearTimeout(saveTimer);
     if (!dirty || !recording || !editorContext) return saveChain;
-    const change = patch();
+    const change = patchRecording();
     const rec = recording;
-    const generation = editorContext.generation;
     dirty = false;
     $('editorSaveState').textContent = 'Saving…';
     saveChain = saveChain.catch(() => {}).then(async () => {
@@ -46,7 +334,7 @@
         const result = await api('saveRecordingFields', {
           id: rec.id,
           revision: rec.revision,
-          generation,
+          generation: editorContext.generation,
           patch: change,
         });
         Object.assign(rec, result.recording || result);
@@ -60,113 +348,193 @@
     return saveChain;
   }
 
-  async function flushVisual(id) {
-    clearTimeout(visualTimers[id]);
-    if (!visualDirty[id]) return visualChains[id] || Promise.resolve();
-    const card = document.querySelector(`[data-visual-id="${id}"]`);
-    if (!card) return Promise.resolve();
-    const item = visuals.find((v) => v.id === id);
-    if (!item) return Promise.resolve();
-    const patchFields = {
-      caption: card.querySelector('.visual-caption').value,
-      title: card.querySelector('.visual-title')?.value ?? item.title,
-      tags: [...new Set((card.querySelector('.visual-tags')?.value || '').split(',').map((t) => t.trim()).filter(Boolean))],
-    };
-    visualDirty[id] = false;
-    const state = card.querySelector('.visual-save');
-    if (state) state.textContent = 'Saving…';
-    visualChains[id] = (visualChains[id] || Promise.resolve()).catch(() => {}).then(async () => {
-      try {
-        const result = await api('saveVisualFields', {
-          id,
-          revision: item.revision,
-          generation: editorContext.generation,
-          patch: patchFields,
-        });
-        Object.assign(item, result.image || result);
-        if (state) state.textContent = 'Saved';
-      } catch (e) {
-        visualDirty[id] = true;
-        if (state) state.textContent = 'Not saved — ' + e;
-        throw e;
-      }
-    });
-    return visualChains[id];
-  }
-
   async function flushAll() {
-    await flushRecording();
-    await Promise.all(visuals.map((v) => flushVisual(v.id)));
+    if (mode === 'recording') await flushRecording();
+    else await flushImageFields();
+    await saveCanvas();
   }
 
-  function renderVisuals(focusId) {
-    const list = $('editorVisuals');
-    if (!list) return;
-    list.replaceChildren(
-      ...visuals.map((item) => {
-        const article = document.createElement('article');
-        article.className = 'visual-card';
-        article.dataset.visualId = item.id;
+  function paintWaveform(peaks, marks, sampleRate, durationSeconds) {
+    const canvas = $('editorWaveform');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#111619';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#98dbc4';
+    ctx.beginPath();
+    const mid = h * 0.55;
+    (peaks || []).forEach(([low, high], i) => {
+      const x = (i / Math.max(1, peaks.length - 1)) * w;
+      ctx.moveTo(x, mid - Math.min(1, high) * mid * 0.85);
+      ctx.lineTo(x, mid - Math.max(-1, low) * mid * 0.85);
+    });
+    ctx.stroke();
+    const rate = sampleRate || 48000;
+    for (const m of marks || []) {
+      const x = durationSeconds > 0 ? (m.frame / rate / durationSeconds) * w : 0;
+      const color = m.colour === 'Mint' ? '#98dbc4' : m.colour === 'Blue' ? '#7eb6ff' : m.colour === 'Red' ? '#ff8f84' : '#e5be60';
+      ctx.fillStyle = color;
+      ctx.fillRect(x - 1, 8, 2, h - 16);
+      const label = m.name || 'Marker';
+      ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
+      const tw = ctx.measureText(label).width + 10;
+      ctx.fillRect(x, 10, tw, 18);
+      ctx.fillStyle = '#151a1e';
+      ctx.fillText(label, x + 5, 23);
+    }
+  }
+
+  function renderMarkerThumbs() {
+    const host = $('editorMarkerThumbs');
+    if (!host) return;
+    const rate = recording?.sampleRate || 48000;
+    const byMarker = new Map();
+    for (const visual of visuals) {
+      for (const link of visual.links || []) {
+        if (link.type === 'marker' || link.tapeFrame != null) {
+          const key = link.id || String(link.tapeFrame);
+          if (!byMarker.has(key)) byMarker.set(key, []);
+          byMarker.get(key).push({ visual, link });
+        }
+      }
+    }
+    const buttons = [];
+    for (const m of markers) {
+      const attached = byMarker.get(m.id) || [];
+      for (const { visual } of attached) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.title = `${humanTitle(visual, 'image')} · ${duration(m.frame / rate)}`;
+        b.setAttribute('aria-label', `${humanTitle(visual, 'image')} at ${duration(m.frame / rate)}`);
         const img = document.createElement('img');
-        img.alt = item.title || 'Visual';
-        img.loading = 'lazy';
-        if (!item.missing)
-          img.src = `sketch-image://image/${encodeURIComponent(item.id)}/thumbnail?revision=${item.revision}`;
-        article.append(img);
-        const title = document.createElement('input');
-        title.className = 'visual-title';
-        title.value = item.title || '';
-        title.placeholder = 'Visual title';
-        article.append(title);
-        const caption = document.createElement('textarea');
-        caption.className = 'visual-caption';
-        caption.rows = 3;
-        caption.value = item.caption || '';
-        caption.placeholder = 'Visual description';
-        article.append(caption);
-        const tags = document.createElement('input');
-        tags.className = 'visual-tags';
-        tags.value = (item.tags || []).join(', ');
-        tags.placeholder = 'Tags';
-        article.append(tags);
-        const meta = document.createElement('small');
-        const keyframe = item.keyframeSource || item.videoKeyframe;
-        if (keyframe) {
-          const seconds = Number(keyframe.actualTimeValue || 0) / Number(keyframe.timescale || 1);
-          meta.textContent = `Keyframe · ${duration(seconds)}${keyframe.tapeFrame != null ? ` · tape frame ${keyframe.tapeFrame}` : ''}`;
-        } else {
-          meta.textContent = item.source || 'Image';
-        }
-        article.append(meta);
-        const state = document.createElement('p');
-        state.className = 'visual-save';
-        state.textContent = 'Saved';
-        article.append(state);
-        for (const field of [title, caption, tags]) {
-          field.oninput = () => {
-            visualDirty[item.id] = true;
-            state.textContent = 'Pending…';
-            clearTimeout(visualTimers[item.id]);
-            visualTimers[item.id] = setTimeout(() => flushVisual(item.id).catch((e) => notice(String(e), true)), 500);
-          };
-        }
-        if (focusId && item.id === focusId) {
-          setTimeout(() => caption.focus(), 0);
-          article.classList.add('focused');
-        }
-        return article;
-      }),
-    );
+        img.alt = '';
+        if (!visual.missing) img.src = `sketch-image://image/${encodeURIComponent(visual.id)}/small?revision=${visual.revision || 1}`;
+        b.append(img);
+        b.onclick = () => openImageEditor(visual.id, recording?.id);
+        buttons.push(b);
+      }
+    }
+    // Also show visuals without marker links as free attachments.
+    for (const visual of visuals) {
+      const linked = (visual.links || []).some((l) => l.type === 'marker' || l.tapeFrame != null);
+      if (linked) continue;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.title = humanTitle(visual, 'image');
+      b.setAttribute('aria-label', humanTitle(visual, 'image'));
+      const img = document.createElement('img');
+      img.alt = '';
+      if (!visual.missing) img.src = `sketch-image://image/${encodeURIComponent(visual.id)}/small?revision=${visual.revision || 1}`;
+      b.append(img);
+      b.onclick = () => openImageEditor(visual.id, recording?.id);
+      buttons.push(b);
+    }
+    host.replaceChildren(...buttons);
   }
 
-  async function loadEditor() {
-    if (!editorContext?.recordingId) {
+  function renderInfoVisuals(focusId) {
+    const list = $('editorVisualList');
+    if (!list) return;
+    list.replaceChildren(...visuals.map((item) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      const img = document.createElement('img');
+      img.alt = '';
+      if (!item.missing) img.src = `sketch-image://image/${encodeURIComponent(item.id)}/small?revision=${item.revision || 1}`;
+      const label = document.createElement('span');
+      label.textContent = humanTitle(item, 'image');
+      b.append(img, label);
+      if (focusId && item.id === focusId) b.classList.add('focused');
+      b.onclick = () => openImageEditor(item.id, recording?.id);
+      return b;
+    }));
+  }
+
+  async function showRecordingEditor() {
+    mode = 'recording';
+    activeImage = null;
+    $('editorWaveform').hidden = false;
+    $('editorMarkerThumbs').hidden = false;
+    $('imageCanvas').hidden = true;
+    $('editorToolbar').hidden = true;
+    $('editorTransport').hidden = false;
+    $('editorRecordingFields').hidden = false;
+    $('editorExport').hidden = false;
+    $('editorTidy').hidden = true;
+    $('editorHeading').textContent = recording?.title || 'Recording';
+    setInfoOpen(false);
+  }
+
+  async function showImageCanvas(image, board) {
+    mode = board ? 'board' : 'image';
+    activeImage = image;
+    $('editorWaveform').hidden = true;
+    $('editorMarkerThumbs').hidden = true;
+    $('imageCanvas').hidden = false;
+    $('editorToolbar').hidden = false;
+    $('editorTransport').hidden = true;
+    $('editorRecordingFields').hidden = false;
+    $('editorExport').hidden = true;
+    $('editorHeading').textContent = humanTitle(image, 'image');
+    $('editorTitle').value = image.title || '';
+    $('editorNotes').value = image.caption || image.notes || '';
+    $('editorTags').value = (image.tags || []).join(', ');
+    $('editorMeta').textContent = [
+      `ID ${image.id}`,
+      `${image.width || '?'} × ${image.height || '?'}`,
+      image.mime || '',
+      image.source || '',
+      (image.links || []).map((l) => associationLabel({ ...l, sampleRate: recording?.sampleRate })).filter(Boolean).join('\n'),
+    ].filter(Boolean).join('\n');
+    canvasDoc = image.canvas && image.canvas.version === 1 ? image.canvas : emptyCanvas(image.id);
+    placementMode = canvasDoc.placement || 'tidy';
+    undoStack = []; redoStack = [];
+    setTool('select');
+    setInfoOpen(false);
+    const img = $('canvasImage');
+    img.hidden = !!board;
+    img.onload = () => { fitCanvas(); applyImageTransform(); };
+    img.src = `sketch-image://image/${encodeURIComponent(image.id)}/display?revision=${image.revision || 1}`;
+    if (board) {
+      canvasDoc.board = board;
+      if (placementMode !== 'free') tidyBoard();
+      else renderBoard();
+    } else {
+      $('editorTidy').hidden = true;
+      renderCanvasObjects();
+    }
+  }
+
+  function fitCanvas() {
+    const viewport = $('canvasViewport');
+    const img = $('canvasImage');
+    if (!viewport || !img?.naturalWidth) { zoom = 1; return; }
+    zoom = Math.min(viewport.clientWidth / img.naturalWidth, viewport.clientHeight / img.naturalHeight, 1);
+    $('canvasWorld').style.transform = `scale(${zoom})`;
+  }
+
+  async function loadEditor(retried = false) {
+    if (!editorContext?.recordingId && !editorContext?.visualId) {
       $('editorPage').hidden = true;
       return;
     }
     const gen = ++loadGeneration;
-    notice('Loading recording…');
+    notice('Loading…');
     try {
+      if (editorContext.visualId && !editorContext.recordingId) {
+        const result = await api('getImage', { id: editorContext.visualId });
+        if (gen !== loadGeneration) return;
+        recording = null;
+        visuals = [result.image];
+        markers = [];
+        $('editorPage').hidden = false;
+        $('workspaceShell').hidden = true;
+        await showImageCanvas(result.image);
+        notice('');
+        return;
+      }
       const result = await api('loadEditor', {
         id: editorContext.recordingId,
         visualId: editorContext.visualId || '',
@@ -179,48 +547,97 @@
       ideas = result.ideas || [];
       if (result.focusedVisual && !visuals.some((v) => v.id === result.focusedVisual.id))
         visuals.unshift(result.focusedVisual);
+      window.__editorRecordingId = recording?.id;
       $('editorPage').hidden = false;
+      $('workspaceShell').hidden = true;
       $('editorTitle').value = recording.title || '';
       $('editorNotes').value = recording.notes || '';
       $('editorTags').value = (recording.tags || []).join(', ');
+      if ($('editorFavorite')) $('editorFavorite').checked = !!recording.favorite;
+      if ($('editorStatus')) $('editorStatus').value = recording.status || 'Unreviewed';
       $('editorSaveState').textContent = 'Saved';
-      $('editorMeta').textContent = `${recording.projectName || 'Unassigned'} · ${duration(recording.duration || 0)} · ${recording.format || ''}`;
+      $('editorMeta').textContent = [
+        `ID ${recording.id}`,
+        `${recording.format || ''}`,
+        `${recording.sampleRate || '?'} Hz · ${recording.channels || '?'} ch`,
+        `${recording.frames || 0} frames`,
+        recording.finalized ? 'Finalized' : 'Not finalized',
+      ].join('\n');
       dirty = false;
-      renderVisuals(editorContext.visualId || result.focusedVisual?.id);
-      const canvas = $('editorWaveform');
-      if (canvas) {
-        const waveform = await api('getWaveform', { id: recording.id });
-        if (gen !== loadGeneration) return;
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.strokeStyle = '#98dbc4';
-        ctx.beginPath();
-        (waveform.peaks || []).forEach(([low, high], i) => {
-          ctx.moveTo(i, 45 - Math.min(1, high) * 42);
-          ctx.lineTo(i, 45 - Math.max(-1, low) * 42);
-        });
-        ctx.stroke();
+      const waveform = await api('getWaveform', { id: recording.id });
+      if (gen !== loadGeneration) return;
+      paintWaveform(waveform.peaks || [], markers, recording.sampleRate, recording.duration || 0);
+      renderMarkerThumbs();
+      renderInfoVisuals(editorContext.visualId || result.focusedVisual?.id);
+      if (!recording.finalized) {
+        $('editorPlaybackHint').hidden = false;
+        $('editorPlaybackHint').textContent = 'This recording cannot play until it is finalized in the plug-in. Finish or stop the take there, then return here.';
+      } else {
+        $('editorPlaybackHint').hidden = true;
       }
-      $('editorMarkers').replaceChildren(
-        ...markers.map((m) => {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = `${duration(m.frame / recording.sampleRate)} · ${m.name || 'Marker'}`;
-          b.onclick = () =>
-            api('editorHostAction', { action: 'seek', seconds: m.frame / recording.sampleRate, generation: editorContext.generation });
-          return b;
-        }),
-      );
+      if (editorContext.visualId || result.focusedVisual?.id) {
+        const focus = result.focusedVisual || visuals.find((v) => v.id === editorContext.visualId);
+        if (focus) await showImageCanvas(focus);
+        else await showRecordingEditor();
+      } else {
+        await showRecordingEditor();
+      }
       notice('');
     } catch (e) {
+      if (!retried && String(e).includes('Editor context changed')) {
+        try {
+          const fresh = await api('editorContext');
+          editorContext = Object.assign({}, editorContext, fresh || {});
+          return loadEditor(true);
+        } catch (retryError) {
+          notice(String(retryError), true);
+          return;
+        }
+      }
       notice(String(e), true);
     }
+  }
+
+  async function openImageEditor(visualId, recordingId) {
+    editorContext = Object.assign({}, editorContext || {}, {
+      recordingId: recordingId || editorContext?.recordingId || '',
+      visualId,
+      generation: editorContext?.generation || 1,
+    });
+    if (recordingId) await loadEditor();
+    else {
+      const result = await api('getImage', { id: visualId });
+      $('editorPage').hidden = false;
+      $('workspaceShell').hidden = true;
+      await showImageCanvas(result.image);
+    }
+  }
+
+  async function openImageBoard(ids) {
+    const images = [];
+    for (const id of ids) images.push((await api('getImage', { id })).image);
+    boardImages = images;
+    const board = images.map((img, i) => ({
+      id: img.id,
+      title: humanTitle(img, 'image'),
+      x: 16 + (i % 3) * 240,
+      y: 16 + Math.floor(i / 3) * 180,
+      w: 220,
+      h: 160,
+    }));
+    $('editorPage').hidden = false;
+    $('workspaceShell').hidden = true;
+    activeImage = images[0];
+    canvasDoc = emptyCanvas(images[0].id);
+    canvasDoc.board = board;
+    canvasDoc.placement = 'tidy';
+    await showImageCanvas(images[0], board);
   }
 
   window.applyEditorContext = async (ctx) => {
     await flushAll().catch(() => {});
     editorContext = ctx;
-    if (!ctx?.recordingId) {
+    if (!ctx?.recordingId && !ctx?.visualId) {
       $('editorPage').hidden = true;
       return;
     }
@@ -233,151 +650,252 @@
   };
 
   window.showEditorRoute = async (recordingId, visualId) => {
-    const shell = $('workspaceShell');
-    const page = $('editorPage');
-    if (shell) shell.hidden = true;
-    if (page) page.hidden = false;
-    editorContext = Object.assign({}, editorContext || {}, {
-      recordingId,
+    let fresh = null;
+    try { fresh = await api('editorContext'); } catch (_) {}
+    editorContext = Object.assign({}, fresh || editorContext || {}, {
+      recordingId: recordingId || fresh?.recordingId || '',
       visualId: visualId || '',
-      generation: (editorContext?.generation || 1),
+      generation: fresh?.generation ?? editorContext?.generation ?? 1,
     });
     await loadEditor();
   };
+
+  window.openSharedEditor = async (recordingId, visualId) => {
+    await window.showEditorRoute(recordingId, visualId);
+  };
+  window.openImageEditor = openImageEditor;
+  window.openImageBoard = openImageBoard;
+
+  async function flushImageFields() {
+    if (!activeImage || (mode !== 'image' && mode !== 'board')) return;
+    try {
+      const patch = {
+        title: $('editorTitle').value,
+        caption: $('editorNotes').value,
+        tags: [...new Set($('editorTags').value.split(',').map((v) => v.trim()).filter(Boolean))],
+      };
+      $('editorSaveState').textContent = 'Saving…';
+      const result = await api('saveVisualFields', {
+        id: activeImage.id,
+        revision: activeImage.revision,
+        generation: editorContext?.generation || 1,
+        patch,
+      });
+      Object.assign(activeImage, result.image || result);
+      $('editorHeading').textContent = humanTitle(activeImage, 'image');
+      $('editorSaveState').textContent = 'Saved';
+    } catch (e) {
+      $('editorSaveState').textContent = 'Not saved — ' + e;
+      throw e;
+    }
+  }
 
   function markDirty() {
     dirty = true;
     $('editorSaveState').textContent = 'Pending…';
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => flushRecording().catch((e) => notice(String(e), true)), 500);
+    saveTimer = setTimeout(() => {
+      const task = mode === 'recording' ? flushRecording() : flushImageFields();
+      task.catch((e) => notice(String(e), true));
+    }, 500);
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
-    for (const id of ['editorTitle', 'editorNotes', 'editorTags']) {
-      const el = $(id);
-      if (el) el.addEventListener('input', markDirty);
+  async function transport(action) {
+    try {
+      if (action === 'play') {
+        const result = await api('editorHostAction', {
+          action: 'play',
+          id: recording?.id,
+          generation: editorContext?.generation,
+        });
+        playing = true;
+        if (result?.duration != null) updatePosition(result.position || 0, result.duration);
+        return;
+      }
+      const result = await api('editorHostAction', { action, generation: editorContext?.generation });
+      if (action === 'pause') playing = false;
+      if (action === 'stop') { playing = false; updatePosition(0, result?.duration || 0); }
+      if (result) updatePosition(result.position || 0, result.duration || 0);
+    } catch (e) {
+      $('editorPlaybackHint').hidden = false;
+      $('editorPlaybackHint').textContent = String(e);
+      notice(String(e), true);
     }
+  }
+
+  function updatePosition(pos, dur) {
+    $('editorPosition').textContent = `${duration(pos || 0)} / ${duration(dur || 0)}`;
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if ($('editorPage')?.hidden) return;
+    if (event.target && ['INPUT', 'TEXTAREA'].includes(event.target.tagName)) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'z') {
+      event.preventDefault();
+      $(event.shiftKey ? 'editorRedo' : 'editorUndo')?.click();
+    } else if (event.key === 'v') setTool('select');
+    else if (event.key === 'c') setTool('crop');
+    else if (event.key === 'r') setTool('rotate');
+    else if (event.key === 't') setTool('text');
+    else if (event.key === 'd') setTool('draw');
+    else if (event.key === 's') setTool('shape');
+    else if (event.key === ' ') {
+      if (mode === 'recording') {
+        event.preventDefault();
+        transport(playing ? 'pause' : 'play');
+      }
+    }
+  });
+
+  document.addEventListener('DOMContentLoaded', () => {
+    for (const id of ['editorTitle', 'editorNotes', 'editorTags', 'editorStatus']) {
+      $(id)?.addEventListener('input', markDirty);
+    }
+    $('editorFavorite')?.addEventListener('change', markDirty);
     $('editorBack')?.addEventListener('click', async () => {
       try {
         await flushAll();
-        await api('editorClose');
-        const shell = $('workspaceShell');
-        const page = $('editorPage');
-        if (page) page.hidden = true;
-        if (shell) shell.hidden = false;
+        try { await api('editorClose'); } catch (_) {}
+        $('editorPage').hidden = true;
+        $('workspaceShell').hidden = false;
+        if (window.restoreLibraryView) await window.restoreLibraryView();
       } catch (e) {
         notice(String(e), true);
       }
     });
-    $('editorPlay')?.addEventListener('click', async () => {
-      await api('editorHostAction', { action: playing ? 'pause' : 'play', generation: editorContext?.generation });
-      playing = !playing;
+    $('editorPlay')?.addEventListener('click', () => transport('play'));
+    $('editorPause')?.addEventListener('click', () => transport('pause'));
+    $('editorStop')?.addEventListener('click', () => transport('stop'));
+    $('editorInfoToggle')?.addEventListener('click', () => setInfoOpen($('editorInfo').hidden));
+    $('editorExport')?.addEventListener('click', async () => {
+      if (!recording?.id) return;
+      try {
+        const result = await api('exportWave', { id: recording.id });
+        if (result?.cancelled) return;
+        notice('WAV exported and revealed in Finder.');
+      } catch (e) { notice(String(e), true); }
     });
-    $('editorOpenLibrary')?.addEventListener('click', async () => {
-      await flushAll();
-      await api('editorHostAction', {
-        action: 'openInLibrary',
-        recordingId: recording?.id,
-        visualId: editorContext?.visualId || '',
-        generation: editorContext?.generation,
-      });
+    $('editorMore')?.addEventListener('click', () => $('editorMoreMenu')?.showModal());
+    $('editorMoreMenu')?.addEventListener('close', async () => {
+      const value = $('editorMoreMenu').returnValue;
+      try {
+        if (value === 'reveal') {
+          if (activeImage) await api('revealImageInFinder', { id: activeImage.id });
+          else await api('editorHostAction', { action: 'reveal', generation: editorContext?.generation });
+        } else if (value === 'repair' && activeImage) {
+          await api('repairImage', { id: activeImage.id, revision: activeImage.revision });
+          await openImageEditor(activeImage.id, recording?.id);
+        } else if (value === 'trash' && activeImage) {
+          const ok = window.libraryDialog
+            ? await window.libraryDialog('Move this image to Trash?', [])
+            : true;
+          if (!ok) return;
+          await api('deleteImage', { id: activeImage.id, revision: activeImage.revision, confirmed: true });
+          $('editorBack').click();
+        }
+      } catch (e) {
+        notice(String(e), true);
+      }
     });
-    $('editorAddVisual')?.addEventListener('click', () => $('editorAddMenu')?.showModal());
+    for (const btn of document.querySelectorAll('#editorToolbar .tool')) {
+      btn.addEventListener('click', () => setTool(btn.dataset.tool));
+    }
+    $('editorUndo')?.addEventListener('click', () => {
+      if (!undoStack.length) return;
+      redoStack.push(JSON.stringify(canvasDoc));
+      canvasDoc = JSON.parse(undoStack.pop());
+      if (canvasDoc.board?.length) renderBoard(); else { applyImageTransform(); renderCanvasObjects(); }
+      scheduleCanvasSave();
+    });
+    $('editorRedo')?.addEventListener('click', () => {
+      if (!redoStack.length) return;
+      undoStack.push(JSON.stringify(canvasDoc));
+      canvasDoc = JSON.parse(redoStack.pop());
+      if (canvasDoc.board?.length) renderBoard(); else { applyImageTransform(); renderCanvasObjects(); }
+      scheduleCanvasSave();
+    });
+    $('editorZoomIn')?.addEventListener('click', () => {
+      zoom = Math.min(8, zoom * 1.25);
+      $('canvasWorld').style.transform = `scale(${zoom})`;
+    });
+    $('editorZoomOut')?.addEventListener('click', () => {
+      zoom = Math.max(0.05, zoom / 1.25);
+      $('canvasWorld').style.transform = `scale(${zoom})`;
+    });
+    $('editorFit')?.addEventListener('click', fitCanvas);
+    $('editorTidy')?.addEventListener('click', tidyBoard);
+    $('editorWaveform')?.addEventListener('click', (event) => {
+      if (!recording) return;
+      const bounds = $('editorWaveform').getBoundingClientRect();
+      const seconds = ((event.clientX - bounds.left) / bounds.width) * (recording.duration || 0);
+      api('editorHostAction', { action: 'seek', seconds, generation: editorContext?.generation });
+      const mark = markers.find((m) => Math.abs(m.frame / recording.sampleRate - seconds) < 0.25);
+      if (mark) {
+        const visual = visuals.find((v) => (v.links || []).some((l) => l.id === mark.id || l.tapeFrame === mark.frame));
+        if (visual) openImageEditor(visual.id, recording.id);
+      }
+    });
     $('editorChooseVideo')?.addEventListener('click', async () => {
       $('editorAddMenu')?.close();
       try {
         const result = await api('editorHostAction', { action: 'chooseVideo', generation: editorContext?.generation });
         if (result?.cancelled) return;
         await loadEditor();
-        notice('Video source ready. Scrub and save a keyframe.');
-        $('keyframePanel').hidden = false;
-        await refreshVideoSources();
-      } catch (e) {
-        notice(String(e), true);
-      }
+      } catch (e) { notice(String(e), true); }
     });
     $('editorImportImage')?.addEventListener('click', async () => {
       $('editorAddMenu')?.close();
       try {
-        await api('editorHostAction', { action: 'importImage', generation: editorContext?.generation });
-        await loadEditor();
-      } catch (e) {
-        notice(String(e), true);
-      }
-    });
-    $('editorReveal')?.addEventListener('click', async () => {
-      await api('editorHostAction', { action: 'reveal', generation: editorContext?.generation });
-    });
-    $('keyframeSave')?.addEventListener('click', async () => {
-      try {
-        const token = $('keyframePanel').dataset.previewToken;
-        if (!token) throw Error('Preview a frame before saving');
-        const result = await api('saveVideoKeyframe', {
-          previewToken: token,
-          idempotencyId: crypto.randomUUID(),
-          generation: editorContext.generation,
+        await api('addImages', {
+          target: { type: 'recording', id: recording.id, recordingId: recording.id },
+          stripMetadata: !!$('stripImageMetadata')?.checked,
         });
         await loadEditor();
-        notice('Keyframe saved');
-        if (result?.image?.id) {
-          const card = document.querySelector(`[data-visual-id="${result.image.id}"] .visual-caption`);
-          card?.focus();
-        }
-      } catch (e) {
-        notice(String(e), true);
-      }
+      } catch (e) { notice(String(e), true); }
     });
-    $('keyframeScrub')?.addEventListener('input', () => {
-      clearTimeout($('keyframeScrub').timer);
-      $('keyframeScrub').timer = setTimeout(previewFrame, 120);
+    const viewport = $('canvasViewport');
+    viewport?.addEventListener('pointerdown', (e) => {
+      if (tool === 'draw') {
+        pushUndo();
+        drawPath = [{ x: e.offsetX / zoom, y: e.offsetY / zoom }];
+        return;
+      }
+      if (tool !== 'select' || e.target !== viewport && e.target !== $('canvasWorld') && e.target !== $('canvasImage')) return;
+      panState = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
+      viewport.setPointerCapture(e.pointerId);
+    });
+    viewport?.addEventListener('pointermove', (e) => {
+      if (drawPath) {
+        drawPath.push({ x: e.offsetX / zoom, y: e.offsetY / zoom });
+        return;
+      }
+      if (!panState) return;
+      viewport.scrollLeft = panState.left + panState.x - e.clientX;
+      viewport.scrollTop = panState.top + panState.y - e.clientY;
+    });
+    viewport?.addEventListener('pointerup', () => {
+      if (drawPath?.length > 1) {
+        const xs = drawPath.map((p) => p.x), ys = drawPath.map((p) => p.y);
+        addObject({
+          type: 'path',
+          points: drawPath,
+          x: Math.min(...xs),
+          y: Math.min(...ys),
+          w: Math.max(...xs) - Math.min(...xs) || 10,
+          h: Math.max(...ys) - Math.min(...ys) || 10,
+        });
+      }
+      drawPath = null;
+      panState = null;
     });
   });
 
-  async function refreshVideoSources() {
-    const result = await api('listVideoSources', { id: recording.id, generation: editorContext.generation });
-    const sources = result.sources || [];
-    const select = $('keyframeSource');
-    select.replaceChildren(
-      ...sources.map((s) => {
-        const o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = s.label || s.id;
-        return o;
-      }),
-    );
-    $('keyframePanel').hidden = sources.length === 0;
-    if (sources[0]) {
-      $('keyframeScrub').max = String(sources[0].duration || 1);
-      await previewFrame();
-    }
-  }
-
-  async function previewFrame() {
-    const sourceId = $('keyframeSource').value;
-    const seconds = Number($('keyframeScrub').value || 0);
-    if (!sourceId) return;
-    const requestId = String(++loadGeneration);
+  setInterval(async () => {
+    if ($('editorPage').hidden || mode !== 'recording') return;
     try {
-      const result = await api('previewVideoFrame', {
-        sourceId,
-        timeValue: Math.round(seconds * 1000),
-        timescale: 1000,
-        generation: editorContext.generation,
-        requestId,
-      });
-      if (result.requestId && result.requestId !== requestId) return;
-      $('keyframePanel').dataset.previewToken = result.previewToken;
-      $('keyframeTime').textContent = duration(Number(result.actualTimeValue) / Number(result.timescale || 1000));
-      if (result.previewDataUrl) $('keyframePreview').src = result.previewDataUrl;
-      $('keyframeSave').disabled = !result.previewToken;
-    } catch (e) {
-      notice(String(e), true);
-      $('keyframeSave').disabled = true;
-    }
-  }
-
-  // Shell integration: selecting a recording opens the shared editor page.
-  window.openSharedEditor = async (recordingId, visualId) => {
-    await window.showEditorRoute(recordingId, visualId);
-  };
+      const p = await api('playback');
+      updatePosition(p.position || 0, p.duration || 0);
+      playing = !!p.playing;
+    } catch (_) {}
+  }, 500);
 })();

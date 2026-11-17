@@ -59,6 +59,39 @@ NSString *now() {
                                          timeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]
                                     formatOptions:NSISO8601DateFormatWithInternetDateTime];
 }
+NSString *exportBasename(NSString *title, NSString *extension) {
+    NSMutableString *name = [NSMutableString string];
+    NSString *source = title.length ? title : @"Recording";
+    for (NSUInteger i = 0; i < source.length; ++i) {
+        unichar c = [source characterAtIndex:i];
+        if (c < 32 || std::strchr("/\\:?%*|\"<>", char(c)))
+            [name appendString:@"-"];
+        else
+            [name appendFormat:@"%C", c];
+    }
+    while ([name hasPrefix:@"."] || [name hasPrefix:@" "])
+        [name deleteCharactersInRange:NSMakeRange(0, 1)];
+    while ([name hasSuffix:@" "] || [name hasSuffix:@"."])
+        [name deleteCharactersInRange:NSMakeRange(name.length - 1, 1)];
+    if (!name.length)
+        [name setString:@"Recording"];
+    if (name.length > 120)
+        [name deleteCharactersInRange:NSMakeRange(120, name.length - 120)];
+    return [name stringByAppendingPathExtension:extension];
+}
+Path uniqueExportPath(const Path &directory, NSString *basename) {
+    Path candidate = directory / utf(basename);
+    if (!fs::exists(candidate))
+        return candidate;
+    const auto stem = candidate.stem().string();
+    const auto extension = candidate.extension().string();
+    for (int i = 2; i < 10000; ++i) {
+        Path next = directory / (stem + "-" + std::to_string(i) + extension);
+        if (!fs::exists(next))
+            return next;
+    }
+    return directory / (stem + "-" + uuid() + extension);
+}
 NSData *encode(id object) {
     NSError *error = nil;
     auto data = [NSJSONSerialization dataWithJSONObject:object options:NSJSONWritingSortedKeys error:&error];
@@ -499,18 +532,26 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
             [seen addObject:identifier];
             [items addObject:@{@"id" : identifier, @"status" : @"queued"}];
         }
+        NSString *destinationDirectory = string(a[@"destinationDirectory"]);
+        if (destinationDirectory.length) {
+            Path destination(utf(destinationDirectory));
+            require(destination.is_absolute() && fs::is_directory(destination) && !fs::is_symlink(destination),
+                    "Export destination must be an existing folder");
+        }
         auto identifier = ns(uuid());
         fs::create_directories(root / "Jobs");
-        durableWrite(
-            root / "Jobs" / (utf(identifier) + ".json"), @{
-                @"version" : @1,
-                @"id" : identifier,
-                @"operation" : operation,
-                @"status" : @"queued",
-                @"createdUTC" : now(),
-                @"items" : items,
-                @"progress" : @0
-            });
+        NSMutableDictionary *job = [@{
+            @"version" : @1,
+            @"id" : identifier,
+            @"operation" : operation,
+            @"status" : @"queued",
+            @"createdUTC" : now(),
+            @"items" : items,
+            @"progress" : @0
+        } mutableCopy];
+        if (destinationDirectory.length)
+            job[@"destinationDirectory"] = destinationDirectory;
+        durableWrite(root / "Jobs" / (utf(identifier) + ".json"), job);
         return @{@"jobId" : identifier};
     }
     if ([op isEqual:@"getJobs"]) {
@@ -582,7 +623,22 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
                     transactionIndex(c, tape);
                 } else {
                     const bool aac = [job[@"operation"] isEqual:@"exportAAC"];
-                    auto destination = tape / "Exports" / ("Library-" + uuid() + (aac ? ".m4a" : ".wav"));
+                    auto recording = record(tape);
+                    NSString *title = string(recording[@"title"]).length ? string(recording[@"title"])
+                                                                        : string(recording[@"track"]);
+                    NSString *basename = exportBasename(title, aac ? @"m4a" : @"wav");
+                    Path destination;
+                    NSString *destinationDirectory = string(job[@"destinationDirectory"]);
+                    if (destinationDirectory.length) {
+                        Path directory(utf(destinationDirectory));
+                        require(directory.is_absolute() && fs::is_directory(directory) &&
+                                    !fs::is_symlink(directory),
+                                "Export destination must be an existing folder");
+                        destination = uniqueExportPath(directory, basename);
+                    } else {
+                        fs::create_directories(tape / "Exports");
+                        destination = uniqueExportPath(tape / "Exports", basename);
+                    }
                     if (aac)
                         exportAAC(tape, destination);
                     else {
@@ -1007,7 +1063,21 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
     }
     if ([op isEqual:@"exportAAC"]) {
         auto path = resolve(c, root, string(a[@"id"]));
-        auto destination = path / "Exports" / ("Listening-" + uuid() + ".m4a");
+        auto recording = record(path);
+        NSString *title = string(recording[@"title"]).length ? string(recording[@"title"])
+                                                            : string(recording[@"track"]);
+        NSString *basename = exportBasename(title, @"m4a");
+        Path destination;
+        NSString *destinationDirectory = string(a[@"destinationDirectory"]);
+        if (destinationDirectory.length) {
+            Path folder(utf(destinationDirectory));
+            require(folder.is_absolute() && fs::is_directory(folder) && !fs::is_symlink(folder),
+                    "Export destination must be an existing folder");
+            destination = uniqueExportPath(folder, basename);
+        } else {
+            fs::create_directories(path / "Exports");
+            destination = uniqueExportPath(path / "Exports", basename);
+        }
         require(!a[@"bitrate"] || [a[@"bitrate"] isKindOfClass:NSNumber.class], "Invalid AAC bitrate");
         exportAAC(path, destination, a[@"bitrate"] ? [a[@"bitrate"] intValue] : 256000);
         return @{@"path" : ns(destination.string())};
@@ -1027,9 +1097,23 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
             return @{@"path" : ns(path.string())};
         auto info = inspect(path);
         if ([op isEqual:@"exportWave"]) {
-            fs::create_directories(path / "Exports");
-            auto destination = path / "Exports" / ("Library-" + uuid() + ".wav");
-            require(fs::space(path).available > uint64_t(info.frames) * info.channels * 4 + (512ull << 20),
+            auto recording = record(path);
+            NSString *title = string(recording[@"title"]).length ? string(recording[@"title"])
+                                                                : string(recording[@"track"]);
+            NSString *basename = exportBasename(title, @"wav");
+            Path destination;
+            NSString *destinationDirectory = string(a[@"destinationDirectory"]);
+            if (destinationDirectory.length) {
+                Path folder(utf(destinationDirectory));
+                require(folder.is_absolute() && fs::is_directory(folder) && !fs::is_symlink(folder),
+                        "Export destination must be an existing folder");
+                destination = uniqueExportPath(folder, basename);
+            } else {
+                fs::create_directories(path / "Exports");
+                destination = uniqueExportPath(path / "Exports", basename);
+            }
+            require(fs::space(destination.parent_path()).available >
+                        uint64_t(info.frames) * info.channels * 4 + (512ull << 20),
                     "Insufficient space for WAV export and recording reserve");
             exportWave(path, {0, info.frames}, destination);
             return @{@"path" : ns(destination.string())};

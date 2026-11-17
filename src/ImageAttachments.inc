@@ -70,9 +70,10 @@ NSDictionary *project(const Path &root,Catalog &c,NSString *identifier) {
 NSDictionary *target(const Path &root,Catalog &c,id supplied,bool validate=true) {
     require([supplied isKindOfClass:NSDictionary.class],"Choose an attachment context first");
     NSString *type=string(supplied[@"type"]),*identifier=string(supplied[@"id"]),*recording=string(supplied[@"recordingId"]);
-    require([@[@"project",@"recording",@"marker",@"idea"] containsObject:type] && identifier.length>0 && identifier.length<=128,"Invalid attachment target");
+    require([@[@"project",@"recording",@"marker",@"idea",@"library"] containsObject:type] && identifier.length>0 && identifier.length<=128,"Invalid attachment target");
     NSMutableDictionary *link=[@{@"type":type,@"id":identifier,@"recordingId":recording,@"timingProvenance":@"none"} mutableCopy];
-    if([type isEqual:@"project"]){if(validate)link[@"label"]=project(root,c,identifier)[@"name"];}
+    if([type isEqual:@"library"]){link[@"label"]=@"Recent";link[@"recordingId"]=@"";}
+    else if([type isEqual:@"project"]){if(validate)link[@"label"]=project(root,c,identifier)[@"name"];}
     else {
         if([type isEqual:@"recording"]) recording=identifier;
         idString(recording);link[@"recordingId"]=recording;
@@ -122,10 +123,11 @@ NSDictionary *present(const Path &root,Catalog &c,const Path &path,NSDictionary 
 }
 NSDictionary *import(const Path &root,Catalog &c,NSDictionary *args,NSString *forcedId=nil){
     auto link=target(root,c,args[@"target"]);Path owner;
-    if([link[@"type"] isEqual:@"project"])owner=root/"LibraryMetadata"/"Projects"/utf(link[@"id"])/"Images";
+    if([link[@"type"] isEqual:@"library"])owner=root/"LibraryMetadata"/"Recent"/"Images";
+    else if([link[@"type"] isEqual:@"project"])owner=root/"LibraryMetadata"/"Projects"/utf(link[@"id"])/"Images";
     else owner=resolve(c,root,link[@"recordingId"])/"Media"/"Attachments-v1";
     inside(root,owner);fs::create_directories(owner);
-    std::unique_ptr<Lock> tapeLease;if(![link[@"type"] isEqual:@"project"])tapeLease=std::make_unique<Lock>(resolve(c,root,link[@"recordingId"]),true);
+    std::unique_ptr<Lock> tapeLease;if(![link[@"type"] isEqual:@"project"]&&![link[@"type"] isEqual:@"library"])tapeLease=std::make_unique<Lock>(resolve(c,root,link[@"recordingId"]),true);
     NSString *sourcePath=string(args[@"path"]);require(sourcePath.length>0,"Native import source is required");Path source(utf(sourcePath));
     require(fs::is_regular_file(source)&&fs::file_size(source)<=maxBytes,"Image is unavailable or larger than 100 MiB");
     NSData *bytes=[NSData dataWithContentsOfFile:sourcePath options:NSDataReadingMappedIfSafe error:nil];Source image(bytes);
@@ -153,6 +155,7 @@ NSDictionary *import(const Path &root,Catalog &c,NSDictionary *args,NSString *fo
 NSArray *rebuild(const Path &root,Catalog &c){
     Lock lock(root/".images.lock");NSMutableArray *errors=[NSMutableArray array];std::vector<Path> metadataPaths;std::map<std::string,int> occurrences;
     std::vector<Path> owners;if(fs::is_directory(root/"LibraryMetadata"/"Projects"))owners.push_back(root/"LibraryMetadata"/"Projects");
+    if(fs::is_directory(root/"LibraryMetadata"/"Recent"))owners.push_back(root/"LibraryMetadata"/"Recent");
     for(const auto &entry:fs::directory_iterator(root))if(entry.is_directory()&&!entry.is_symlink()&&fs::exists(entry.path()/"recording.json")) {
         auto attachments=entry.path()/"Media"/"Attachments-v1";if(fs::is_directory(attachments))owners.push_back(attachments);
         // Import legacy still snapshots additively, retaining original IDs/files/sidecars and timing provenance.
@@ -176,7 +179,7 @@ NSArray *rebuild(const Path &root,Catalog &c){
     return errors;
 }
 NSDictionary *handle(const Path &root,Catalog &c,NSString *op,NSDictionary *a){
-    NSSet *operations=[NSSet setWithArray:@[@"importImageFile",@"listImages",@"getImage",@"updateImageMetadata",@"linkImage",@"unlinkImage",@"deleteImage",@"imageFile",@"imageStorageStatistics",@"repairImageFile"]];if(![operations containsObject:op])return nil;
+    NSSet *operations=[NSSet setWithArray:@[@"importImageFile",@"listImages",@"getImage",@"updateImageMetadata",@"linkImage",@"unlinkImage",@"deleteImage",@"imageFile",@"imageStorageStatistics",@"repairImageFile",@"getImageCanvas",@"saveImageCanvas"]];if(![operations containsObject:op])return nil;
     if([op isEqual:@"imageStorageStatistics"]){Statement q(c.db,"SELECT count(*),coalesce(sum(size_bytes),0),coalesce(sum(missing),0) FROM images");q.next();uint64_t caches=0;Statement paths(c.db,"SELECT metadata_path FROM images");while(paths.next()){auto folder=inside(root,root/utf(paths.text(0))).parent_path();for(const char *name:{"thumb-small.jpg","thumb.jpg","display.png"}){std::error_code ec;auto size=fs::file_size(folder/name,ec);if(!ec)caches+=size;}}return @{@"count":@(sqlite3_column_int64(q.stmt,0)),@"originalBytes":@(sqlite3_column_int64(q.stmt,1)),@"missing":@(sqlite3_column_int64(q.stmt,2)),@"cacheBytes":@(caches)};}
     if([op isEqual:@"listImages"]){
         NSString *query=[string(a[@"query"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];NSDictionary *scope=a[@"target"]?target(root,c,a[@"target"],false):nil;
@@ -203,7 +206,26 @@ NSDictionary *handle(const Path &root,Catalog &c,NSString *op,NSDictionary *a){
     auto path=locate(root,c,string(a[@"id"]));NSMutableDictionary *d=[load(path) mutableCopy];
     auto file=original(root,path,d);
     std::unique_ptr<Lock> tapeLease;auto relative=path.lexically_relative(root);if(relative.begin()!=relative.end()){auto owner=root/ *relative.begin();if(fs::exists(owner/"recording.json"))tapeLease=std::make_unique<Lock>(owner,true);}
-    if([op isEqual:@"getImage"])return @{@"image":present(root,c,path,d)};
+    if([op isEqual:@"getImage"]){
+        NSMutableDictionary *image=[present(root,c,path,d) mutableCopy];
+        auto canvasPath=path.parent_path()/"canvas-v1.json";
+        if(fs::is_regular_file(canvasPath))image[@"canvas"]=read(canvasPath);
+        return @{@"image":image};
+    }
+    if([op isEqual:@"getImageCanvas"]){
+        auto canvasPath=path.parent_path()/"canvas-v1.json";
+        return @{@"canvas":read(canvasPath,true),@"revision":d[@"revision"]};
+    }
+    if([op isEqual:@"saveImageCanvas"]){
+        require(a[@"revision"]&&[a[@"revision"] longLongValue]==[d[@"revision"] longLongValue],"Image changed; reload before saving the canvas");
+        NSDictionary *canvas=a[@"canvas"];require([canvas isKindOfClass:NSDictionary.class],"Missing canvas document");
+        require([canvas[@"version"] intValue]==1,"Unsupported canvas version");
+        require([canvas[@"objects"] isKindOfClass:NSArray.class]&&[canvas[@"objects"] count]<=500,"Invalid canvas objects");
+        NSMutableDictionary *document=[canvas mutableCopy];
+        document[@"version"]=@1;document[@"updatedUTC"]=now();document[@"imageId"]=d[@"id"];
+        durableWrite(path.parent_path()/"canvas-v1.json",document);
+        return @{@"canvas":document,@"revision":d[@"revision"]};
+    }
     if([op isEqual:@"repairImageFile"]){
         require(a[@"revision"]&&[a[@"revision"] longLongValue]==[d[@"revision"] longLongValue],"Image changed; reload before repairing");
         Path source(utf(string(a[@"path"])));require(fs::is_regular_file(source)&&fs::file_size(source)<=maxBytes,"Repair source is unavailable or too large");

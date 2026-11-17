@@ -25,6 +25,13 @@ typedef char *(*SketchWorkspaceActionFn)(void *context, const char *action, cons
 void sketch_workspace_set_action_handler(SketchWorkspaceHandle, SketchWorkspaceActionFn handler, void *context);
 void *sketch_workspace_nsview(SketchWorkspaceHandle);
 
+/// Installs a local key-down monitor so a shortcut recorder can see Return, arrows, and other
+/// system keys. The callback runs on the main thread and returns 1 to consume the event.
+/// Modifier bits: 1 command, 2 shift, 4 option, 8 control.
+typedef int (*SketchKeyCaptureFn)(void *context, int keyCode, int modifiers, unsigned text);
+void *sketch_key_capture_begin(SketchKeyCaptureFn function, void *context);
+void sketch_key_capture_end(void *token);
+
 #ifdef __OBJC__
 /// Shared WKWebView workspace used by the AU and SketchTape Library.
 @interface SketchWorkspaceView : NSView

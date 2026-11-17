@@ -39,6 +39,26 @@ void fitLabel(Label &label, bool bold, bool mono = false) {
 void fitField(TextEditor &editor) {
     editor.applyFontToAllText(Font(FontOptions(sketch::ui::scaledText(float(editor.getHeight()), 0.55f))));
 }
+var libraryCall(const sketch::Path &root, DynamicObject *request) {
+    char *catalog = sketch_catalog_path(root.string().c_str());
+    const auto body = JSON::toString(var(request));
+    char *result = sketch_library_request(root.string().c_str(), catalog ? catalog : "", body.toRawUTF8());
+    sketch_catalog_path_free(catalog);
+    if (!result)
+        throw std::runtime_error("Library service unavailable");
+    const String text = String::fromUTF8(result);
+    sketch_library_free(result);
+    const var parsed = JSON::parse(text);
+    if (auto *object = parsed.getDynamicObject())
+        if (object->hasProperty("error"))
+            throw std::runtime_error(object->getProperty("error").toString().toStdString());
+    return parsed;
+}
+void fitWrappingLabel(Label &label, float rowHeight) {
+    label.setMinimumHorizontalScale(1.f);
+    label.setJustificationType(Justification::topLeft);
+    label.setFont(FontOptions(sketch::ui::scaledText(std::max(1.f, rowHeight), 0.52f)));
+}
 String timelineTime(Frame position, double rate, int digits = 1) {
     if (rate <= 0)
         return {};
@@ -73,9 +93,18 @@ String measureLabel(MeasurePoint point) {
                                                 : "Measure ~" + String(point.approximateNumber);
 }
 struct MarkButton : TextButton {
+    bool spaceHint = false;
     MarkButton() : TextButton("Mark") {
         setTitle("Mark passage");
         setTooltip("Mark the current playhead position");
+    }
+    void setSpaceHint(bool enabled) {
+        if (spaceHint == enabled)
+            return;
+        spaceHint = enabled;
+        setTooltip(enabled ? "Mark the current playhead position (Space)"
+                           : "Mark the current playhead position");
+        repaint();
     }
     void resized() override { repaint(); }
     void paintButton(Graphics &g, bool hover, bool pressed) override {
@@ -83,16 +112,23 @@ struct MarkButton : TextButton {
         g.setColour((isEnabled() ? amber : amber.withAlpha(.6f))
                         .withMultipliedBrightness(pressed ? .86f
                                                   : hover ? 1.08f
-                                                          : 1.f));
+                                                          : spaceHint ? 1.06f
+                                                                      : 1.f));
         g.fillRoundedRectangle(bounds, bounds.getHeight() * 0.12f);
+        if (spaceHint) {
+            g.setColour(background.withAlpha(0.55f));
+            g.drawRoundedRectangle(bounds.reduced(std::max(1.f, bounds.getHeight() * 0.06f)),
+                                   bounds.getHeight() * 0.1f, std::max(1.5f, bounds.getHeight() * 0.045f));
+        }
         g.setFont(FontOptions(bounds.getHeight() * 0.55f, Font::bold));
         const int textWidth = GlyphArrangement::getStringWidthInt(g.getCurrentFont(), "Mark");
         const float flagW = bounds.getHeight() * 0.5f;
         const float gap = bounds.getHeight() * 0.16f;
         const float pole = std::max(1.f, bounds.getHeight() * 0.045f);
         const float flagH = bounds.getHeight() * 0.52f;
+        const float badgeW = spaceHint ? std::min(bounds.getWidth() * 0.38f, bounds.getHeight() * 2.4f) : 0.f;
         int left = std::max(int(bounds.getHeight() * 0.16f),
-                            int((getWidth() - flagW - gap - float(textWidth)) / 2.f));
+                            int((getWidth() - badgeW - flagW - gap - float(textWidth)) / 2.f));
         int mid = getHeight() / 2;
         g.setColour(background);
         g.fillRect(float(left), float(mid) - flagH * 0.5f, pole, flagH);
@@ -108,6 +144,15 @@ struct MarkButton : TextButton {
         g.fillPath(flag);
         g.drawText("Mark", left + int(flagW + gap), int(top), textWidth + int(gap), int(flagH),
                    Justification::centredLeft);
+        if (spaceHint && badgeW > 8.f) {
+            auto badge = bounds.reduced(bounds.getHeight() * 0.2f).removeFromRight(badgeW);
+            badge.setX(std::min(badge.getX(), bounds.getRight() - badgeW - bounds.getHeight() * 0.12f));
+            g.setColour(background.withAlpha(0.16f));
+            g.fillRoundedRectangle(badge, badge.getHeight() * 0.22f);
+            g.setColour(background);
+            g.setFont(FontOptions(badge.getHeight() * 0.62f, Font::bold));
+            g.drawFittedText("Space", badge.toNearestInt(), Justification::centred, 1);
+        }
     }
 };
 class WaveDragSurface final : public Component, public SettableTooltipClient {
@@ -359,7 +404,27 @@ class Wave : public Component, public TooltipClient, private Timer {
         if (std::abs(px - right) <= handle) return OverviewDrag::right;
         return OverviewDrag::pan;
     }
+    enum class PanHover { none, top, bottom };
+    PanHover panHover = PanHover::none;
+    void updatePanHover(Point<int> position) {
+        PanHover next = PanHover::none;
+        if (info.frames > 0 && !dragging && !surface.isVisible() && markerAt(position) < 0 &&
+            inPanBand(position.y))
+            next = position.y < rulerHeight() + panBandHeight() ? PanHover::top : PanHover::bottom;
+        if (next == panHover)
+            return;
+        panHover = next;
+        repaint();
+    }
+    void mouseExit(const MouseEvent &) override {
+        if (panHover != PanHover::none) {
+            panHover = PanHover::none;
+            repaint();
+        }
+        setMouseCursor(MouseCursor::NormalCursor);
+    }
     void mouseMove(const MouseEvent &e) override {
+        updatePanHover(e.getPosition());
         if (exportArmed) {
             setMouseCursor(surface.ready.existsAsFile() ? MouseCursor::DraggingHandCursor
                                                          : MouseCursor::WaitCursor);
@@ -651,6 +716,15 @@ class Wave : public Component, public TooltipClient, private Timer {
             g.setColour(ink);
             g.setFont(FontOptions(getHeight() * 0.06f, Font::bold));
             g.drawText("Waiting for audio", getLocalBounds(), Justification::centred);
+        }
+        if (panHover != PanHover::none && info.frames > 0) {
+            const int height = std::max(1, panBandHeight());
+            const int y = panHover == PanHover::top ? rulerHeight() : h - height;
+            g.setColour(mint.withAlpha(0.22f));
+            g.fillRect(0, y, getWidth(), height);
+            g.setColour(mint);
+            const int thickness = std::max(2, height / 5);
+            g.fillRect(0, y + (height - thickness) / 2, getWidth(), thickness);
         }
     }
     void paintOverChildren(Graphics &g) override {
@@ -1113,6 +1187,23 @@ class TrashButton final : public TextButton {
     }
 };
 
+struct HotkeyButton : TextButton {
+    HotkeyButton() : TextButton(String::fromUTF8("Assign hotkey…")) {}
+    bool learning = false;
+    std::function<bool(const KeyPress &)> onKey;
+    std::function<void()> onLearningFocusLost;
+    bool keyPressed(const KeyPress &key) override {
+        if (learning && onKey && onKey(key))
+            return true;
+        return TextButton::keyPressed(key);
+    }
+    void focusLost(FocusChangeType cause) override {
+        TextButton::focusLost(cause);
+        if (learning && onLearningFocusLost)
+            onLearningFocusLost();
+    }
+};
+
 class RecordingsTable final : public Component, private TableListBoxModel {
     static constexpr int deleteColumn = 5;
     struct Row {
@@ -1130,7 +1221,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     ToggleButton projectOnly{"Show only this project's files"};
     TextButton projectButton{"Project..."}, libraryButton{"Open Library"}, imagesButton{"Images"};
     TableListBox table{"Stored Recordings", this};
-    TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Close"};
+    TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Back to Tape"};
     Label heading, empty, error;
 
     int getNumRows() override { return int(rows.size()); }
@@ -1454,6 +1545,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TrashButton trash;
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
     std::unique_ptr<AlertWindow> markerDialog;
+    std::unique_ptr<AlertWindow> saveDialog;
     ToggleButton dontAskAgain{"Don't ask me again"};
     std::unique_ptr<AlertWindow> deleteDialog;
     SettingsPage settingsPage;
@@ -1462,7 +1554,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
     Label triggersTitle, licenseTitle, licenseStatus, editionLabel, updateStatus;
     ToggleButton markerSpace{"Space in preview"};
     ToggleButton dontAskDelete{"Don't ask before deleting recordings"};
-    TextButton markerHotkey{String::fromUTF8("Assign hotkey…")}, clearHotkey{"Clear"};
+    HotkeyButton markerHotkey;
+    TextButton clearHotkey{"Clear"};
     TextButton activateLicense{"Activate"}, deactivateLicense{"Deactivate"}, revalidateLicense{"Revalidate"};
     TextButton purchasePro{"Purchase Pro"}, supportLink{"Support"}, checkUpdates{"Check for Updates"};
     TextEditor licenseKey;
@@ -1470,6 +1563,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
     ComboBox editionOverride;
     Array<MidiDeviceInfo> midiDevices;
     bool learningHotkey = false;
+    bool hotkeyCaptureQueued = false;
+    void *hotkeyCapture = nullptr;
+    KeyPress capturedHotkey;
     bool settingsOpen = false;
     bool editorOpen = false;
     bool returnToRecordings = false;
@@ -1678,8 +1774,63 @@ class Editor final : public AudioProcessorEditor, private Timer {
     bool canMarkWithSpace() const {
         return t.markerSpace && t.isPreviewOnlyPlaying() && canUseMarkerKeys();
     }
+    void stopHotkeyCapture() {
+        hotkeyCaptureQueued = false;
+        if (hotkeyCapture) {
+            sketch_key_capture_end(hotkeyCapture);
+            hotkeyCapture = nullptr;
+        }
+    }
+    void beginHotkeyCapture() {
+        stopHotkeyCapture();
+        hotkeyCapture = sketch_key_capture_begin(
+            [](void *context, int keyCode, int modifiers, unsigned text) {
+                return static_cast<Editor *>(context)->takeCapturedKey(keyCode, modifiers, text);
+            },
+            this);
+    }
+    int takeCapturedKey(int keyCode, int sketchModifiers, unsigned text) {
+        if (!learningHotkey)
+            return 0;
+        if (hotkeyCaptureQueued)
+            return 1;
+        int flags = 0;
+        if (sketchModifiers & 1)
+            flags |= ModifierKeys::commandModifier;
+        if (sketchModifiers & 2)
+            flags |= ModifierKeys::shiftModifier;
+        if (sketchModifiers & 4)
+            flags |= ModifierKeys::altModifier;
+        if (sketchModifiers & 8)
+            flags |= ModifierKeys::ctrlModifier;
+        capturedHotkey = KeyPress(keyCode, ModifierKeys(flags), (juce_wchar)text);
+        if (capturedHotkey.isKeyCode(KeyPress::spaceKey))
+            return 1;
+        hotkeyCaptureQueued = true;
+        MessageManager::callAsync([safe = Component::SafePointer<Editor>(this)] {
+            if (safe)
+                safe->acceptHotkey(safe->capturedHotkey);
+        });
+        return 1;
+    }
+    bool acceptHotkey(const KeyPress &key) {
+        if (key.isKeyCode(KeyPress::spaceKey))
+            return true;
+        if (!learningHotkey && !hotkeyCaptureQueued)
+            return false;
+        {
+            std::lock_guard lock(t.controls);
+            if (!key.isKeyCode(KeyPress::escapeKey))
+                t.markerHotkey = KeyPress(key.getKeyCode(), key.getModifiers().withoutMouseButtons(), 0);
+            learningHotkey = false;
+        }
+        stopHotkeyCapture();
+        updateHotkeyButton();
+        return true;
+    }
     void updateHotkeyButton() {
         const bool assigned = t.markerHotkey.isValid();
+        markerHotkey.learning = learningHotkey;
         markerHotkey.setButtonText(learningHotkey ? String::fromUTF8("Press a key…") : assigned
                                    ? t.markerHotkey.getTextDescriptionWithIcons() : String::fromUTF8("Assign hotkey…"));
         clearHotkey.setEnabled(assigned);
@@ -2013,6 +2164,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
     Frame preparedPin = -1;
     bool pending = false;
     bool exportingSave = false;
+    bool openManagementAfterSave = false;
+    bool refreshing = false;
     int heldMarkerKey = 0;
     int playRecoveryStage = 0;
     double playRecoveryAt = 0;
@@ -2173,6 +2326,98 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                 self.update();
                             });
     }
+    void commitSelectionSave(String title, String notes, String tagsText) {
+        sketch::Path source, root;
+        sketch::Range range;
+        String projectId;
+        double rate = 0;
+        {
+            std::lock_guard lock(t.controls);
+            source = t.selected;
+            root = t.settings.root;
+            range = t.range;
+            projectId = String(t.settings.projectId);
+            rate = wave.info.rate;
+        }
+        if (source.empty() || range.end <= range.first) {
+            message = "Highlight a selection before saving";
+            update();
+            return;
+        }
+        title = title.trim();
+        notes = notes.trim();
+        StringArray tags;
+        for (auto part : StringArray::fromTokens(tagsText, ",", "")) {
+            auto tag = part.trim();
+            if (tag.isNotEmpty())
+                tags.addIfNotAlreadyThere(tag);
+        }
+        try {
+            saveIdea(source, range, title.toStdString(), tags.joinIntoString(", ").toStdString(), false);
+            const auto info = inspect(source);
+            const String id(info.id);
+            DynamicObject::Ptr enrollArgs = new DynamicObject();
+            enrollArgs->setProperty("path", String(source.string()));
+            enrollArgs->setProperty("id", id);
+            DynamicObject::Ptr enroll = new DynamicObject();
+            enroll->setProperty("version", 1);
+            enroll->setProperty("operation", "enrollRecording");
+            enroll->setProperty("arguments", var(enrollArgs.get()));
+            libraryCall(root, enroll.get());
+            DynamicObject::Ptr getArgs = new DynamicObject();
+            getArgs->setProperty("id", id);
+            DynamicObject::Ptr get = new DynamicObject();
+            get->setProperty("version", 1);
+            get->setProperty("operation", "getRecording");
+            get->setProperty("arguments", var(getArgs.get()));
+            const var current = libraryCall(root, get.get());
+            const var recording = current.getProperty("recording", var());
+            StringArray merged;
+            if (auto *existing = recording.getProperty("tags", var()).getArray())
+                for (const auto &tag : *existing) {
+                    auto text = tag.toString().trim();
+                    if (text.isNotEmpty())
+                        merged.addIfNotAlreadyThere(text);
+                }
+            for (const auto &tag : tags)
+                merged.addIfNotAlreadyThere(tag);
+            DynamicObject::Ptr patch = new DynamicObject();
+            if (title.isNotEmpty())
+                patch->setProperty("title", title);
+            if (notes.isNotEmpty())
+                patch->setProperty("notes", notes);
+            Array<var> tagVars;
+            for (const auto &tag : merged)
+                tagVars.add(tag);
+            patch->setProperty("tags", tagVars);
+            DynamicObject::Ptr updateArgs = new DynamicObject();
+            updateArgs->setProperty("id", id);
+            updateArgs->setProperty("revision", recording.getProperty("revision", 0));
+            updateArgs->setProperty("patch", var(patch.get()));
+            DynamicObject::Ptr update = new DynamicObject();
+            update->setProperty("version", 1);
+            update->setProperty("operation", "updateRecordingMetadata");
+            update->setProperty("arguments", var(updateArgs.get()));
+            libraryCall(root, update.get());
+            auto safeName = File::createLegalFileName(title.isNotEmpty() ? title : "Selection");
+            if (safeName.isEmpty())
+                safeName = "Selection";
+            const auto dest = source / "Exports" /
+                              (safeName.toStdString() + "_" + std::to_string(range.first) + "-" +
+                               std::to_string(range.end) + ".wav");
+            message = rate > 0 ? "Saving " + timelineTime(range.first, rate) + " - " + timelineTime(range.end, rate)
+                               : "Saving selection";
+            openManagementAfterSave = true;
+            prepare(dest, true);
+            recordings.open(root, source, projectId);
+            if (!job.valid())
+                recordings.showError(message);
+        } catch (const std::exception &e) {
+            message = e.what();
+            openManagementAfterSave = false;
+            update();
+        }
+    }
     void prepare(sketch::Path dest, bool saveAs) {
         if (job.valid())
             return;
@@ -2205,6 +2450,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
         update();
     }
     void update() {
+        if (refreshing)
+            return;
+        refreshing = true;
+        struct RefreshGuard {
+            bool &flag;
+            ~RefreshGuard() { flag = false; }
+        } guard{refreshing};
         std::lock_guard lock(t.controls);
         if (seenMarkerRevision != t.markerRevision) {
             seenMarkerRevision = t.markerRevision;
@@ -2228,7 +2480,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
             } catch (const std::exception &e) {
                 message = e.what();
                 invalidate();
+                if (openManagementAfterSave && recordings.isVisible())
+                    recordings.showError(message);
             }
+            openManagementAfterSave = false;
         }
         const auto clock = Time::getMillisecondCounterHiRes();
         if (clock >= nextStorageCheck && !storageView->running.exchange(true)) {
@@ -2316,6 +2571,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         folder.setEnabled(!active);
         mark.setEnabled((t.recorder.capturing() && t.recorder.elapsed() > 0) ||
                         (!t.selected.empty() && wave.info.frames > 0));
+        mark.setSpaceHint(canMarkWithSpace());
         play.setToggleState(t.preview.playing && !t.preview.paused, dontSendNotification);
         pause.setToggleState(t.preview.playing && t.preview.paused, dontSendNotification);
         loop.setToggleState(t.preview.loop, dontSendNotification);
@@ -2407,12 +2663,18 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (wave.surface.isVisible() && (t.range.first != selectionAtStart.first ||
                                          t.range.end != selectionAtStart.end || t.pin != preparedPin))
             invalidate();
-        save.setEnabled(!pending && !job.valid() && selection().end > selection().first);
+        const bool showSave = controlsVisible && t.range.end > t.range.first;
+        save.setEnabled(showSave && !pending && !job.valid());
+        if (save.isVisible() != showSave) {
+            save.setVisible(showSave);
+            resized();
+        }
     }
 
   public:
     explicit Editor(Tape &p) : AudioProcessorEditor(p), t(p), wave(p), meter(p) {
         setLookAndFeel(&theme);
+        theme.setWindowSize(960, 600);
         setWantsKeyboardFocus(true);
         setResizable(true, true);
         setResizeLimits(740, 480, 3840, 2160);
@@ -2726,17 +2988,58 @@ class Editor final : public AudioProcessorEditor, private Timer {
         wave.armExport = [this, exportName] {
             prepare(t.selected / "Exports" / (exportName() + "_" + uuid().substr(0, 8) + ".wav"), false);
         };
-        save.onClick = [this, exportName] {
-            picker = std::make_unique<FileChooser>(
-                "Save Selection", File(String((t.selected / (exportName() + ".wav")).string())), "*.wav", true,
-                false, this);
-            picker->launchAsync(
-                FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting,
-                [safe = Component::SafePointer<Editor>(this)](const FileChooser &c) {
-                    if (safe && c.getResult() != File())
-                        safe->prepare(c.getResult().withFileExtension("wav").getFullPathName().toStdString(),
-                                      true);
-                });
+        save.onClick = [this] {
+            sketch::Path source;
+            sketch::Range range;
+            double rate = 0;
+            String trackName;
+            String existingTags;
+            {
+                std::lock_guard lock(t.controls);
+                source = t.selected;
+                range = t.range;
+                rate = wave.info.rate > 0 ? wave.info.rate : t.settings.rate;
+                trackName = wave.info.track.empty() ? String(t.settings.label) : String(wave.info.track);
+            }
+            if (source.empty() || range.end <= range.first)
+                return;
+            try {
+                existingTags = String(recordingAnnotations(source).tags);
+            } catch (const std::exception &) {
+            }
+            if (trackName.isEmpty())
+                trackName = "Selection";
+            const auto suggested = trackName + " " + timelineTime(range.first, rate) + " - " +
+                                   timelineTime(range.end, rate);
+            saveDialog = std::make_unique<AlertWindow>(
+                "Save Selection",
+                "Save this highlighted passage in the Sketch Tape library. The audio is stored with the recording, "
+                "and you can return to the tape from the library list.",
+                MessageBoxIconType::NoIcon);
+            auto &dialog = *saveDialog;
+            addChildComponent(dialog);
+            dialog.addTextEditor("title", suggested, "Title");
+            dialog.addTextEditor("notes", {}, "Notes");
+            dialog.addTextEditor("tags", existingTags, "Tags, separated by commas");
+            if (auto *notesEditor = dialog.getTextEditor("notes")) {
+                notesEditor->setMultiLine(true, true);
+                notesEditor->setReturnKeyStartsNewLine(true);
+            }
+            dialog.addButton("Save", 1, KeyPress(KeyPress::returnKey));
+            dialog.addButton("Cancel", 0, KeyPress(KeyPress::escapeKey));
+            dialog.setCentrePosition(getLocalBounds().getCentre());
+            dialog.enterModalState(false, ModalCallbackFunction::create(
+                [safe = Component::SafePointer<Editor>(this)](int result) {
+                    if (!safe)
+                        return;
+                    auto dismissed = std::move(safe->saveDialog);
+                    if (result != 1 || dismissed == nullptr)
+                        return;
+                    safe->commitSelectionSave(dismissed->getTextEditorContents("title"),
+                                              dismissed->getTextEditorContents("notes"),
+                                              dismissed->getTextEditorContents("tags"));
+                }));
+            dialog.getTextEditor("title")->grabKeyboardFocus();
         };
         for (auto *field : {&label, &session, &maximumLength, &storageLow, &storageCritical, &storageReserve}) {
             field->setColour(TextEditor::backgroundColourId, panel);
@@ -2915,10 +3218,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
         storageHelp.setColour(Label::textColourId, muted);
         storageHelp.setJustificationType(Justification::topLeft);
         storageStatus.setJustificationType(Justification::topLeft);
-        storageLowCaption.setText("GB free — warn that the recording disk is getting low", dontSendNotification);
-        storageCriticalCaption.setText("GB free — warn that the recording disk is almost full", dontSendNotification);
-        storageReserveCaption.setText("GB free — stop recording and leave the disk this much room",
-                                      dontSendNotification);
+        storageLowCaption.setText(String::fromUTF8("GB free \xe2\x80\x94 warn that the recording disk is getting low"),
+                                  dontSendNotification);
+        storageCriticalCaption.setText(
+            String::fromUTF8("GB free \xe2\x80\x94 warn that the recording disk is almost full"), dontSendNotification);
+        storageReserveCaption.setText(
+            String::fromUTF8("GB free \xe2\x80\x94 stop recording and leave the disk this much room"),
+            dontSendNotification);
         storageUnavailable.setText("Storage protection is not available in this edition.", dontSendNotification);
         for (auto *caption : {&storageLowCaption, &storageCriticalCaption, &storageReserveCaption, &storageUnavailable})
             caption->setColour(Label::textColourId, muted);
@@ -2942,15 +3248,31 @@ class Editor final : public AudioProcessorEditor, private Timer {
         dontAskDelete.setTooltip("Applies to the tape and Stored Recordings.");
         markerHotkey.setTooltip("Assign a marker shortcut for when SketchTape has keyboard focus");
         markerHotkey.onClick = [this] {
-            std::lock_guard lock(t.controls);
-            learningHotkey = true;
+            {
+                std::lock_guard lock(t.controls);
+                learningHotkey = true;
+            }
             markerHotkey.grabKeyboardFocus();
+            updateHotkeyButton();
+            beginHotkeyCapture();
+        };
+        markerHotkey.onKey = [this](const KeyPress &key) {
+            if (hotkeyCaptureQueued)
+                return true;
+            return acceptHotkey(key);
+        };
+        markerHotkey.onLearningFocusLost = [this] {
+            if (hotkeyCaptureQueued || !learningHotkey)
+                return;
+            learningHotkey = false;
+            stopHotkeyCapture();
             updateHotkeyButton();
         };
         clearHotkey.onClick = [this] {
             std::lock_guard lock(t.controls);
             t.markerHotkey = {};
             learningHotkey = false;
+            stopHotkeyCapture();
             updateHotkeyButton();
         };
         markerMidi.setTitle("MIDI input for markers");
@@ -2967,6 +3289,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 commitLength();
                 commitStorage();
                 learningHotkey = false;
+                stopHotkeyCapture();
+                updateHotkeyButton();
             } else {
                 std::lock_guard lock(t.controls);
                 maximumLength.setText(String(t.minutes), false);
@@ -3004,6 +3328,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
         startTimerHz(5);
     }
     ~Editor() override {
+        learningHotkey = false;
+        markerHotkey.learning = false;
+        markerHotkey.onKey = nullptr;
+        markerHotkey.onLearningFocusLost = nullptr;
+        stopHotkeyCapture();
         if (workspace) {
             sketch_workspace_set_close_handler(workspace, nullptr, nullptr);
             sketch_workspace_set_action_handler(workspace, nullptr, nullptr);
@@ -3017,15 +3346,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         std::lock_guard lock(t.controls);
         if (editorOpen)
             return false;
-        if (learningHotkey && markerHotkey.hasKeyboardFocus(true)) {
-            if (k.isKeyCode(KeyPress::spaceKey))
-                return true;
-            if (!k.isKeyCode(KeyPress::escapeKey))
-                t.markerHotkey = KeyPress(k.getKeyCode(), k.getModifiers().withoutMouseButtons(), 0);
-            learningHotkey = false;
-            updateHotkeyButton();
-            return true;
-        }
+        if (learningHotkey && (markerHotkey.hasKeyboardFocus(true) || hotkeyCaptureQueued))
+            return acceptHotkey(k);
         if (hasKeyboardFocus(true) && !settingsOpen && !t.recordingEngaged() && !getCurrentlyModalComponent() &&
             !dynamic_cast<TextEditor *>(getCurrentlyFocusedComponent()) &&
             (k.isKeyCode('z') || k.isKeyCode('Z')) && k.getModifiers().isCommandDown() &&
@@ -3045,6 +3367,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
             heldMarkerKey = 0;
         return false;
     }
+    void focusGained(FocusChangeType) override { update(); }
+    void focusLost(FocusChangeType) override { update(); }
+    void focusOfChildComponentChanged(FocusChangeType) override { update(); }
     void paint(Graphics &g) override {
         g.fillAll(background);
         if (!settingsOpen && !editorOpen && follow.getHeight() > 0 && mark.getHeight() > 0) {
@@ -3055,6 +3380,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         }
     }
     void resized() override {
+        theme.setWindowSize(getWidth(), getHeight());
         const float padX = getWidth() * 0.016f;
         const float padY = getHeight() * 0.014f;
         const float gap = getHeight() * 0.008f;
@@ -3112,7 +3438,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         transportRow.items.add(cell(undo, 2.1f));
         transportRow.items.add(cell(redo, 2.1f));
         transportRow.items.add(cell(trash, 1.1f));
-        actionRow.items.add(cell(save, 1.3f));
+        if (save.isVisible())
+            actionRow.items.add(cell(save, 1.3f));
         actionRow.items.add(cell(detail, 3.f));
         column.items.add(band(header, 1.f));
         column.items.add(band(identity, 1.f));
@@ -3153,18 +3480,18 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         stack(settingsTitle, 1.3f);
         stack(originTitle, 0.9f);
-        stack(originHelp, 0.8f);
+        stack(originHelp, 2.f);
         timecodeRow.items.add(cell(timecode, 0.f).withFlex(0.f, 0.f, getWidth() * 0.28f));
         timecodeRow.items.add(FlexItem().withFlex(1.f));
         stackRow(timecodeRow, 1.f);
         stack(folderTitle, 0.9f);
-        stack(folderPath, 0.75f);
+        stack(folderPath, 1.8f);
         folderRow.items.add(cell(folder, 0.f).withFlex(0.f, 0.f, getWidth() * 0.2f));
         folderRow.items.add(FlexItem().withFlex(1.f));
         stackRow(folderRow, 1.f);
         stack(storageTitle, 0.9f);
-        stack(storageHelp, 1.7f);
-        stack(storageStatus, 1.3f);
+        stack(storageHelp, 3.8f);
+        stack(storageStatus, 4.2f);
         if (protectStorage) {
             lowRow.items.add(cell(storageLow, 0.f).withFlex(0.f, 0.f, getWidth() * 0.1f));
             lowRow.items.add(cell(storageLowCaption, 1.f));
@@ -3172,9 +3499,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
             criticalRow.items.add(cell(storageCriticalCaption, 1.f));
             reserveRow.items.add(cell(storageReserve, 0.f).withFlex(0.f, 0.f, getWidth() * 0.1f));
             reserveRow.items.add(cell(storageReserveCaption, 1.f));
-            stackRow(lowRow, 1.f);
-            stackRow(criticalRow, 1.f);
-            stackRow(reserveRow, 1.f);
+            stackRow(lowRow, 1.6f);
+            stackRow(criticalRow, 1.6f);
+            stackRow(reserveRow, 1.6f);
         } else {
             stack(storageUnavailable, 0.9f);
         }
@@ -3201,8 +3528,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         linkRow.items.add(cell(checkUpdates, 1.4f));
         linkRow.items.add(cell(editionOverride, 1.8f));
         stackRow(linkRow, 1.f);
-        stack(licenseStatus, 0.7f);
-        stack(updateStatus, 0.7f);
+        stack(licenseStatus, 1.8f);
+        stack(updateStatus, 1.8f);
         const float contentWidth = std::max(1.f, float(settingsPage.getWidth()) - getWidth() * 0.02f);
         page.performLayout(Rectangle<float>(pagePad, pagePad, std::max(1.f, contentWidth - pagePad * 2.f), getHeight() * 6.f));
         const float contentBottom = page.items.isEmpty() ? pagePad : page.items.getLast().currentBounds.getBottom();
@@ -3211,10 +3538,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
                             &lengthTitle, &triggersTitle, &licenseTitle})
             fitLabel(*label, true);
         fitLabel(time, true, true);
-        for (auto *label : {&track, &detail, &originHelp, &folderPath, &storageHelp, &storageStatus, &storageLowCaption,
+        for (auto *label : {&track, &detail})
+            fitLabel(*label, false);
+        for (auto *label : {&originHelp, &folderPath, &storageHelp, &storageStatus, &storageLowCaption,
                             &storageCriticalCaption, &storageReserveCaption, &storageUnavailable, &lengthHelp,
                             &editionLabel, &licenseStatus, &updateStatus})
-            fitLabel(*label, false);
+            fitWrappingLabel(*label, rowH);
         for (auto *field : {&label, &session, &maximumLength, &storageLow, &storageCritical, &storageReserve, &licenseKey})
             fitField(*field);
         repaint();

@@ -4,6 +4,7 @@
 #include "License.h"
 #include "MarkerEdits.h"
 #include "Preview.h"
+#include "VideoCapture.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 class Tape final : public juce::AudioProcessor {
@@ -34,6 +35,9 @@ class Tape final : public juce::AudioProcessor {
     // Kept only so older project state that stored videoMode still loads.
     juce::String videoMode = "desktop", desktopMode = "region", cameraDevice;
     juce::int64 captureDisplay = 0;
+    sketch::VideoSetup videoSetup;
+    sketch::VideoCapture videoCapture;
+    void syncVideoCapture();
     void setMarkerMidiDevice(juce::String id);
     juce::String getMarkerMidiDevice();
     bool isPreviewOnlyPlaying() const {

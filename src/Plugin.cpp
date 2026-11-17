@@ -83,17 +83,22 @@ void Tape::releaseResources() {
     std::lock_guard lock(controls);
     hostTransportStopped = false;
     preview.stop();
+    videoCapture.stop();
     recorder.stop();
 }
 void Tape::updateTrackProperties(const TrackProperties &props) {
     std::lock_guard lock(controls);
     hostName = props.name.value_or(String()).toStdString();
 }
+void Tape::syncVideoCapture() {
+    videoCapture.setSetup(videoSetup);
+}
 void Tape::toggleRecording() {
     std::lock_guard lock(controls);
     if (recorder.busy()) {
         const bool resume = recorder.isPaused();
         recorder.setPaused(!resume);
+        videoCapture.setPaused(!resume);
         if (resume) {
             preview.stop();
             selected = recorder.folder();
@@ -109,6 +114,7 @@ void Tape::toggleRecording() {
 }
 void Tape::newRecording() {
     std::lock_guard lock(controls);
+    videoCapture.stop();
     recorder.stop();
     toggleCapture();
 }
@@ -116,6 +122,7 @@ void Tape::panic() {
     std::lock_guard lock(controls);
     const bool open = recorder.busy();
     const auto head = open && recorder.elapsed() > 0 ? recorder.elapsed() - 1 : sketch::Frame{-1};
+    videoCapture.panicStop();
     recorder.finish();
     if (!open)
         return;
@@ -129,6 +136,7 @@ void Tape::trashRecording(const sketch::Path &path) {
     if (recorder.busy() && std::filesystem::equivalent(path, recorder.folder(), ec)) {
         if (recordingEngaged())
             throw std::runtime_error("Stop this recording before deleting it.");
+        videoCapture.stop();
         recorder.stop();
     }
     const bool deletingSelected = path == selected || std::filesystem::equivalent(path, selected, ec);
@@ -144,6 +152,7 @@ void Tape::trashRecording(const sketch::Path &path) {
 void Tape::toggleCapture() {
     std::lock_guard lock(controls);
     if (recorder.busy()) {
+        videoCapture.stop();
         recorder.stop();
         return;
     }
@@ -156,6 +165,15 @@ void Tape::toggleCapture() {
         selected = recorder.folder();
         range = {};
         pin = -1;
+        syncVideoCapture();
+        if (videoSetup.enabled && hasFeature(Feature::VideoCapture)) {
+            try {
+                const auto info = inspect(selected);
+                videoCapture.start(selected, info.id, settings.rate);
+            } catch (...) {
+                videoCapture.start(selected, {}, settings.rate);
+            }
+        }
     }
 }
 std::optional<Frame> Tape::addMarker() {
@@ -280,8 +298,17 @@ void Tape::getStateInformation(MemoryBlock &out) {
     x.setAttribute("minutes", minutes);
     x.setAttribute("videoMode", videoMode);
     x.setAttribute("desktopMode", desktopMode);
-    x.setAttribute("cameraDevice", cameraDevice);
-    x.setAttribute("captureDisplay", String(captureDisplay));
+    x.setAttribute("cameraDevice", cameraDevice.isNotEmpty() ? cameraDevice : String(videoSetup.cameraDeviceId));
+    x.setAttribute("captureDisplay", String(videoSetup.displayId ? videoSetup.displayId : captureDisplay));
+    x.setAttribute("videoEnabled", videoSetup.enabled);
+    x.setAttribute("videoSource", int(videoSetup.source));
+    x.setAttribute("videoScreenFps", videoSetup.screenFps);
+    x.setAttribute("videoCameraFps", videoSetup.cameraFps);
+    x.setAttribute("videoResolution", videoSetup.resolution);
+    x.setAttribute("videoRegionX", videoSetup.regionX);
+    x.setAttribute("videoRegionY", videoSetup.regionY);
+    x.setAttribute("videoRegionW", videoSetup.regionW);
+    x.setAttribute("videoRegionH", videoSetup.regionH);
     x.setAttribute("fallbackTempo", settings.fallbackTempo);
     x.setAttribute("fallbackNumerator", settings.fallbackNumerator);
     x.setAttribute("fallbackDenominator", settings.fallbackDenominator);
@@ -344,6 +371,18 @@ void Tape::setStateInformation(const void *data, int size) {
     desktopMode = x->getStringAttribute("desktopMode", "region");
     cameraDevice = x->getStringAttribute("cameraDevice");
     captureDisplay = x->getStringAttribute("captureDisplay").getLargeIntValue();
+    videoSetup.enabled = x->getBoolAttribute("videoEnabled", false);
+    videoSetup.source = VideoSourceKind(jlimit(0, 2, x->getIntAttribute("videoSource", int(VideoSourceKind::Screen))));
+    videoSetup.screenFps = jlimit(1, 30, x->getIntAttribute("videoScreenFps", 5));
+    videoSetup.cameraFps = jlimit(1, 60, x->getIntAttribute("videoCameraFps", 30));
+    videoSetup.resolution = x->getIntAttribute("videoResolution", 720);
+    videoSetup.cameraDeviceId = cameraDevice.toStdString();
+    videoSetup.displayId = captureDisplay;
+    videoSetup.regionX = jlimit(0.0, 1.0, x->getDoubleAttribute("videoRegionX", 0.1));
+    videoSetup.regionY = jlimit(0.0, 1.0, x->getDoubleAttribute("videoRegionY", 0.1));
+    videoSetup.regionW = jlimit(0.05, 1.0, x->getDoubleAttribute("videoRegionW", 0.5));
+    videoSetup.regionH = jlimit(0.05, 1.0, x->getDoubleAttribute("videoRegionH", 0.5));
+    syncVideoCapture();
     const auto fallbackTempo = x->getDoubleAttribute("fallbackTempo", 120);
     settings.fallbackTempo = std::isfinite(fallbackTempo) ? jlimit(20., 400., fallbackTempo) : 120.;
     settings.fallbackNumerator = jlimit(1, 32, x->getIntAttribute("fallbackNumerator", 4));

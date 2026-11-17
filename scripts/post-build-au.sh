@@ -12,6 +12,12 @@ if [[ -d "$web_src" ]]; then
   cp -R "$web_src" "$web_dst"
 fi
 
+# Hosts that read the AU Info.plist need the screen-capture usage string.
+/usr/libexec/PlistBuddy -c 'Add :NSScreenCaptureUsageDescription string SketchTape records a selected screen area alongside the audio take.' \
+  "$component/Contents/Info.plist" 2>/dev/null ||
+/usr/libexec/PlistBuddy -c 'Set :NSScreenCaptureUsageDescription SketchTape records a selected screen area alongside the audio take.' \
+  "$component/Contents/Info.plist"
+
 # Sign the finished bundle before the installer verifies and atomically swaps it.
 codesign --force --sign - --timestamp=none "$component"
 ./scripts/install-local.sh "$component"

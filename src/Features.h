@@ -22,6 +22,7 @@ enum class Feature : uint64_t {
     AacExport = 1ULL << 10,
     MusicPlaylistExport = 1ULL << 11,
     StorageProtection = 1ULL << 12,
+    VideoCapture = 1ULL << 13,
 };
 
 struct FeatureInfo {
@@ -45,18 +46,18 @@ inline constexpr FeatureInfo kFeatureRegistry[] = {
     {Feature::AacExport, "aacExport", "AAC export", "Create listening AAC copies"},
     {Feature::MusicPlaylistExport, "musicPlaylistExport", "Music playlist export", "Send copies to Apple Music"},
     {Feature::StorageProtection, "storageProtection", "Storage protection", "Disk space thresholds and reserves"},
+    {Feature::VideoCapture, "videoCapture", "Video capture", "Record camera and screen with the audio take"},
 };
 
-// Placeholder assignments: every current capability is Free and Pro until product tiers are decided.
 inline constexpr uint64_t kAllFeatures =
     uint64_t(Feature::Recording) | uint64_t(Feature::Playback) | uint64_t(Feature::Markers) |
     uint64_t(Feature::MarkerEditing) | uint64_t(Feature::LibraryBrowser) | uint64_t(Feature::LibrarySearch) |
     uint64_t(Feature::Metadata) | uint64_t(Feature::Images) | uint64_t(Feature::AudioExport) |
     uint64_t(Feature::WavPackArchive) | uint64_t(Feature::AacExport) | uint64_t(Feature::MusicPlaylistExport) |
-    uint64_t(Feature::StorageProtection);
+    uint64_t(Feature::StorageProtection) | uint64_t(Feature::VideoCapture);
 
-inline constexpr uint64_t kFreeFeatures = kAllFeatures;
-inline constexpr uint64_t kProOnlyFeatures = 0;
+inline constexpr uint64_t kProOnlyFeatures = uint64_t(Feature::VideoCapture);
+inline constexpr uint64_t kFreeFeatures = kAllFeatures & ~kProOnlyFeatures;
 inline constexpr uint64_t kProFeatures = kFreeFeatures | kProOnlyFeatures;
 
 enum class EditionOverride : uint8_t { None = 0, Free = 1, Pro = 2 };

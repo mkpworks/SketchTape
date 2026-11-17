@@ -13,7 +13,10 @@ option(SKETCH_INSTALL_AFTER_BUILD "Install the AU and refresh host registration"
 juce_add_plugin(Tape COMPANY_NAME "${SKETCH_PUBLISHER_NAME}" COMPANY_WEBSITE "${SKETCH_PUBLISHER_WEBSITE}"
   BUNDLE_ID local.sketchaudio.sketchtape
   PLUGIN_MANUFACTURER_CODE SkAu PLUGIN_CODE SkTp FORMATS AU PRODUCT_NAME "${SKETCH_PRODUCT_NAME}"
-  EDITOR_WANTS_KEYBOARD_FOCUS TRUE COPY_PLUGIN_AFTER_BUILD FALSE)
+  EDITOR_WANTS_KEYBOARD_FOCUS TRUE COPY_PLUGIN_AFTER_BUILD FALSE
+  CAMERA_PERMISSION_ENABLED TRUE
+  CAMERA_PERMISSION_TEXT "SketchTape records the camera you select alongside the audio take."
+  PLIST_TO_MERGE "${CMAKE_CURRENT_SOURCE_DIR}/config/au-permissions.plist")
 file(GLOB_RECURSE SKETCH_LIBRARY_WEB CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/library/Web/*")
 if(SKETCH_INSTALL_AFTER_BUILD)
 add_custom_command(TARGET Tape_AU POST_BUILD
@@ -27,15 +30,20 @@ else()
   add_custom_command(TARGET Tape_AU POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:Tape_AU>/Contents/Resources"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/library/Web" "$<TARGET_BUNDLE_DIR:Tape_AU>/Contents/Resources/Web"
+    COMMAND /bin/bash -c "/usr/libexec/PlistBuddy -c 'Add :NSScreenCaptureUsageDescription string SketchTape records a selected screen area alongside the audio take.' \"$<TARGET_BUNDLE_DIR:Tape_AU>/Contents/Info.plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Set :NSScreenCaptureUsageDescription SketchTape records a selected screen area alongside the audio take.' \"$<TARGET_BUNDLE_DIR:Tape_AU>/Contents/Info.plist\""
     COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:Tape_AU>"
     VERBATIM)
 endif()
-target_sources(Tape PRIVATE src/Plugin.cpp src/Editor.cpp src/License.cpp src/Updates.cpp)
+target_sources(Tape PRIVATE src/Plugin.cpp src/Editor.cpp src/License.cpp src/Updates.cpp src/VideoCapture.mm)
+set_source_files_properties(src/VideoCapture.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_definitions(Tape PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
   $<$<BOOL:${SKETCHTAPE_DEVELOPMENT}>:SKETCHTAPE_DEVELOPMENT=1>)
-target_link_libraries(Tape PRIVATE juce::juce_audio_processors juce::juce_audio_devices juce::juce_gui_extra)
+target_link_libraries(Tape PRIVATE juce::juce_audio_processors juce::juce_audio_devices juce::juce_gui_extra
+  "-framework AVFoundation" "-framework ScreenCaptureKit" "-framework CoreMedia" "-framework CoreVideo"
+  "-framework CoreImage" "-framework ImageIO" "-framework AppKit" "-framework QuartzCore")
 add_subdirectory(third_party/wavpack EXCLUDE_FROM_ALL)
-add_library(recorder STATIC src/Recorder.cpp src/Storage.mm src/Media.mm src/Timeline.mm src/MusicalMap.mm src/MarkerEdits.mm)
+add_library(recorder STATIC src/Recorder.cpp src/Storage.mm src/Media.mm src/Timeline.mm src/MusicalMap.mm src/MarkerEdits.mm
+  src/VideoClock.cpp)
 set_source_files_properties(src/MusicalMap.mm src/MarkerEdits.mm src/Media.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(recorder PUBLIC src)
 target_link_libraries(recorder PUBLIC wavpack "-framework Foundation" "-framework AudioToolbox")
@@ -70,6 +78,10 @@ add_executable(feature_tests tests/Features.cpp src/License.cpp src/Updates.cpp)
 target_include_directories(feature_tests PRIVATE src)
 target_compile_definitions(feature_tests PRIVATE SKETCHTAPE_DEVELOPMENT=1)
 add_test(NAME features COMMAND feature_tests)
+
+add_executable(video_clock_tests tests/VideoClock.cpp)
+target_link_libraries(video_clock_tests PRIVATE recorder)
+add_test(NAME video_clock COMMAND video_clock_tests)
 
 # Shared, non-real-time library service. Tape folders remain authoritative.
 find_package(SQLite3 REQUIRED)

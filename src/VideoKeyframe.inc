@@ -77,6 +77,32 @@ NSArray *listSources(const Path &root, Catalog &c, NSDictionary *a) {
             }];
         }
     }
+    auto captured = media / "Video";
+    auto manifestPath = captured / "manifest.json";
+    if (fs::is_regular_file(manifestPath)) {
+        auto manifest = read(manifestPath, true);
+        NSArray *items = [manifest[@"sources"] isKindOfClass:NSArray.class] ? manifest[@"sources"] : @[];
+        for (NSDictionary *item in items) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSString *relative = string(item[@"path"]);
+            if (!relative.length) continue;
+            Path movie = captured / utf(relative);
+            NSString *type = string(item[@"type"]);
+            NSString *label = [type isEqual:@"camera"] ? @"Camera capture" : [type isEqual:@"screen"] ? @"Screen capture" : @"Captured video";
+            [sources addObject:@{
+                @"id" : string(item[@"id"]).length ? string(item[@"id"]) : relative,
+                @"label" : label,
+                @"kind" : @"capture",
+                @"path" : ns(movie.string()),
+                @"duration" : item[@"mediaLast"] ?: @0,
+                @"available" : @(fs::is_regular_file(movie) && ![item[@"incomplete"] boolValue]),
+                @"firstHost" : item[@"firstHost"] ?: [NSNull null],
+                @"lastHost" : item[@"lastHost"] ?: [NSNull null],
+                @"mediaLast" : item[@"mediaLast"] ?: @0,
+                @"boot" : string(manifest[@"clockBoot"])
+            }];
+        }
+    }
     return sources;
 }
 NSDictionary *sourceById(const Path &root, Catalog &c, NSString *recordingId, NSString *sourceId) {

@@ -33,10 +33,26 @@ static void testFeatureRegistry() {
     for (const auto &info : kFeatureRegistry) {
         CHECK(bits.insert(uint64_t(info.feature)).second);
         CHECK(ids.insert(info.id).second);
-        CHECK((kFreeFeatures & uint64_t(info.feature)) != 0);
         CHECK((kProFeatures & uint64_t(info.feature)) != 0);
+        if (uint64_t(info.feature) & kProOnlyFeatures)
+            CHECK((kFreeFeatures & uint64_t(info.feature)) == 0);
+        else
+            CHECK((kFreeFeatures & uint64_t(info.feature)) != 0);
     }
     CHECK((kProFeatures & kFreeFeatures) == kFreeFeatures);
+    CHECK((kProOnlyFeatures & uint64_t(Feature::VideoCapture)) != 0);
+    CHECK((kFreeFeatures & uint64_t(Feature::VideoCapture)) == 0);
+}
+
+static void testVideoCaptureEntitlement() {
+    auto &features = FeatureManager::shared();
+    features.setOverride(EditionOverride::Free);
+    features.setEdition(Edition::Free);
+    CHECK(!features.hasFeature(Feature::VideoCapture));
+    features.setOverride(EditionOverride::Pro);
+    features.setEdition(Edition::Pro);
+    CHECK(features.hasFeature(Feature::VideoCapture));
+    features.setOverride(EditionOverride::None);
 }
 
 static void testDevelopmentMode() {
@@ -164,6 +180,7 @@ static void testUpdates() {
 int main() {
     testBrand();
     testFeatureRegistry();
+    testVideoCaptureEntitlement();
     testDevelopmentMode();
     testGumroadMock();
     testPlaybackHelper();

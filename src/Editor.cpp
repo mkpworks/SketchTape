@@ -7,6 +7,8 @@
 #include "Theme.h"
 #include "TransportControls.h"
 #include "Updates.h"
+#include "VideoCapture.h"
+#include "VideoClock.h"
 #include "WorkspaceHost.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 #include <cstdio>
@@ -1161,6 +1163,209 @@ PropertiesFile::Options recordingPreferences() {
     options.millisecondsBeforeSaving = -1;
     return options;
 }
+
+class VideoIconButton final : public TextButton {
+  public:
+    VideoIconButton() : TextButton("Video") {
+        setTitle("Video capture");
+        setTooltip("Video capture settings");
+    }
+    void paintButton(Graphics &g, bool over, bool down) override {
+        getLookAndFeel().drawButtonBackground(g, *this, findColour(buttonColourId), over, down);
+        auto area = getLocalBounds().toFloat().reduced(getWidth() * 0.22f, getHeight() * 0.28f);
+        g.setColour(!isEnabled() ? muted.withAlpha(0.45f) : over || down ? mint : ink);
+        g.fillRoundedRectangle(area.removeFromLeft(area.getWidth() * 0.72f), 2.f);
+        juce::Path lens;
+        lens.addTriangle(area.getX(), area.getCentreY(), area.getRight(), area.getY(), area.getRight(), area.getBottom());
+        g.fillPath(lens);
+    }
+};
+
+class VideoPicture final : public Component {
+  public:
+    void setJpeg(const std::vector<uint8_t> &bytes) {
+        if (bytes.empty()) {
+            image = {};
+            repaint();
+            return;
+        }
+        image = ImageFileFormat::loadFrom(bytes.data(), bytes.size());
+        repaint();
+    }
+    void paint(Graphics &g) override {
+        g.fillAll(Colour(0xff0b1014));
+        g.setColour(border);
+        g.drawRect(getLocalBounds(), 1);
+        if (image.isValid())
+            g.drawImageWithin(image, 0, 0, getWidth(), getHeight(), RectanglePlacement::centred);
+        else {
+            g.setColour(muted);
+            g.setFont(FontOptions(scaledText(float(getHeight()), 0.08f)));
+            g.drawFittedText("No video frame", getLocalBounds().reduced(8), Justification::centred, 2);
+        }
+    }
+
+  private:
+    Image image;
+};
+
+class VideoSettingsPanel final : public Component {
+  public:
+    Label heading{"", "Video Capture"}, enableLabel{"", "Enable video capture"},
+        enableHelp{"", "Start and stop with audio recording"}, sourceLabel{"", "Capture source"},
+        rateLabel{"", "Frame rate"}, resolutionLabel{"", "Resolution"}, proBadge{"", "PRO"};
+    ToggleButton enable;
+    ComboBox source, rate, resolution, camera;
+    TextButton selectArea{"Select capture area..."}, copySettings{"Copy settings"}, close{"Done"};
+    std::function<void(VideoSetup)> onApply;
+    std::function<void()> onSelectArea;
+    std::function<void()> onClose;
+
+    VideoSettingsPanel() {
+        for (auto *c : std::initializer_list<Component *>{&heading, &enableLabel, &enableHelp, &sourceLabel, &rateLabel,
+                                                          &resolutionLabel, &proBadge, &enable, &source, &rate,
+                                                          &resolution, &camera, &selectArea, &copySettings, &close})
+            addAndMakeVisible(c);
+        heading.setFont(FontOptions(18.f, Font::bold));
+        proBadge.setJustificationType(Justification::centred);
+        proBadge.setColour(Label::backgroundColourId, Colour(0xff2d6cdf));
+        proBadge.setColour(Label::textColourId, Colours::white);
+        enableHelp.setColour(Label::textColourId, muted);
+        sourceLabel.setColour(Label::textColourId, muted);
+        rateLabel.setColour(Label::textColourId, muted);
+        resolutionLabel.setColour(Label::textColourId, muted);
+        source.addItem("Selected screen area", 1);
+        source.addItem("Camera", 2);
+        source.addItem("Screen and camera", 3);
+        for (int fps : {1, 2, 5, 10, 15, 30})
+            rate.addItem(String(fps) + " fps", fps);
+        resolution.addItem("480p", 480);
+        resolution.addItem("720p", 720);
+        resolution.addItem("1080p", 1080);
+        resolution.addItem("Original", 1);
+        enable.onClick = [this] { refreshVisibility(); };
+        source.onChange = [this] { refreshVisibility(); };
+        copySettings.onClick = [this] {
+            if (onApply)
+                onApply(currentSetup());
+            if (onClose)
+                onClose();
+        };
+        close.onClick = [this] {
+            if (onClose)
+                onClose();
+        };
+        selectArea.onClick = [this] {
+            if (onSelectArea)
+                onSelectArea();
+        };
+        setOpaque(true);
+    }
+
+    void setCameras(const std::vector<CameraInfo> &devices, const String &selected) {
+        camera.clear(dontSendNotification);
+        int index = 1;
+        int selectedId = 0;
+        for (const auto &device : devices) {
+            camera.addItem(String(device.name), index);
+            if (selected.isNotEmpty() && selected == String(device.id))
+                selectedId = index;
+            ++index;
+        }
+        if (camera.getNumItems() == 0)
+            camera.addItem("No camera found", 1);
+        camera.setSelectedId(selectedId > 0 ? selectedId : 1, dontSendNotification);
+        cameraDevices = devices;
+    }
+
+    void load(const VideoSetup &setup) {
+        enable.setToggleState(setup.enabled, dontSendNotification);
+        source.setSelectedId(int(setup.source) + 1, dontSendNotification);
+        const bool cameraOnly = setup.source == VideoSourceKind::Camera;
+        rate.setSelectedId(cameraOnly ? setup.cameraFps : setup.screenFps, dontSendNotification);
+        resolution.setSelectedId(setup.resolution > 0 ? setup.resolution : 1, dontSendNotification);
+        refreshVisibility();
+    }
+
+    VideoSetup currentSetup() const {
+        VideoSetup setup;
+        setup.enabled = enable.getToggleState();
+        setup.source = VideoSourceKind(jlimit(0, 2, source.getSelectedId() - 1));
+        const int fps = rate.getSelectedId() > 0 ? rate.getSelectedId() : 5;
+        if (setup.source == VideoSourceKind::Camera)
+            setup.cameraFps = fps;
+        else
+            setup.screenFps = fps;
+        if (setup.source == VideoSourceKind::ScreenAndCamera)
+            setup.cameraFps = std::max(setup.cameraFps, 30);
+        setup.resolution = resolution.getSelectedId() == 1 ? 0 : resolution.getSelectedId();
+        const int cameraIndex = camera.getSelectedItemIndex();
+        if (isPositiveAndBelow(cameraIndex, int(cameraDevices.size())))
+            setup.cameraDeviceId = cameraDevices[size_t(cameraIndex)].id;
+        return setup;
+    }
+
+    void paint(Graphics &g) override {
+        g.fillAll(Colour(0xcc0b1014));
+        auto card = cardBounds().toFloat();
+        g.setColour(panel);
+        g.fillRoundedRectangle(card, 14.f);
+        g.setColour(border);
+        g.drawRoundedRectangle(card, 14.f, 1.f);
+    }
+
+    void resized() override {
+        auto card = cardBounds();
+        const int pad = 18;
+        auto area = card.reduced(pad);
+        heading.setBounds(area.removeFromTop(28).removeFromLeft(area.getWidth() - 56));
+        proBadge.setBounds(card.getRight() - pad - 48, card.getY() + pad, 48, 24);
+        area.removeFromTop(8);
+        auto enableRow = area.removeFromTop(28);
+        enableLabel.setBounds(enableRow.removeFromLeft(enableRow.getWidth() - 36));
+        enable.setBounds(enableRow);
+        enableHelp.setBounds(area.removeFromTop(20));
+        area.removeFromTop(12);
+        sourceLabel.setBounds(area.removeFromTop(18));
+        source.setBounds(area.removeFromTop(32));
+        area.removeFromTop(8);
+        selectArea.setBounds(area.removeFromTop(32));
+        camera.setBounds(area.removeFromTop(32));
+        area.removeFromTop(12);
+        auto quality = area.removeFromTop(56);
+        auto left = quality.removeFromLeft(quality.getWidth() / 2).reduced(0, 0);
+        auto right = quality;
+        rateLabel.setBounds(left.removeFromTop(18));
+        rate.setBounds(left.removeFromTop(32).reduced(0, 0).withTrimmedRight(8));
+        resolutionLabel.setBounds(right.removeFromTop(18));
+        resolution.setBounds(right.removeFromTop(32).withTrimmedLeft(8));
+        auto actions = card.reduced(pad).removeFromBottom(36);
+        copySettings.setBounds(actions.removeFromRight(140));
+        actions.removeFromRight(8);
+        close.setBounds(actions.removeFromRight(80));
+        refreshVisibility();
+    }
+
+  private:
+    std::vector<CameraInfo> cameraDevices;
+    Rectangle<int> cardBounds() const {
+        return getLocalBounds().withSizeKeepingCentre(std::min(420, getWidth() - 40), std::min(420, getHeight() - 40));
+    }
+    void refreshVisibility() {
+        const bool on = enable.getToggleState();
+        const auto kind = VideoSourceKind(jlimit(0, 2, source.getSelectedId() - 1));
+        const bool screen = on && (kind == VideoSourceKind::Screen || kind == VideoSourceKind::ScreenAndCamera);
+        const bool cam = on && (kind == VideoSourceKind::Camera || kind == VideoSourceKind::ScreenAndCamera);
+        sourceLabel.setVisible(on);
+        source.setVisible(on);
+        rateLabel.setVisible(on);
+        rate.setVisible(on);
+        resolutionLabel.setVisible(on);
+        resolution.setVisible(on);
+        selectArea.setVisible(screen);
+        camera.setVisible(cam);
+    }
+};
 constexpr auto skipDeleteConfirmation = "skipRecordingDeleteConfirmation";
 
 class TrashButton final : public TextButton {
@@ -1544,11 +1749,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TextButton freeRecord{"Free Record"}, newRecording{"New Recording"};
     TrashButton trash;
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
+    VideoIconButton videoButton;
+    VideoPicture videoPicture;
+    VideoSettingsPanel videoPanel;
+    Label videoStatus;
     std::unique_ptr<AlertWindow> markerDialog;
     std::unique_ptr<AlertWindow> saveDialog;
     ToggleButton dontAskAgain{"Don't ask me again"};
     std::unique_ptr<AlertWindow> deleteDialog;
     SettingsPage settingsPage;
+    Label videoSettingsTitle, videoEnableHelp;
+    ToggleButton videoEnable{"Enable video capture"};
+    ComboBox videoSource, videoRate, videoResolution, videoCamera;
+    TextButton videoSelectArea{"Select capture area..."}, videoApplySettings{"Copy settings"};
+    Frame lastVideoPreviewFrame = -1;
     RecordingsTable recordings;
     Label settingsTitle, originTitle, originHelp, folderTitle, folderPath, lengthTitle, lengthHelp;
     Label triggersTitle, licenseTitle, licenseStatus, editionLabel, updateStatus;
@@ -1607,10 +1821,100 @@ class Editor final : public AudioProcessorEditor, private Timer {
         workspaceComponent.setVisible(false);
         for (auto *c : getChildren())
             if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
-                c != &settingsPage && c != &recordings && c != &workspaceComponent)
+                c != &settingsPage && c != &recordings && c != &workspaceComponent && c != &videoPanel)
                 c->setVisible(!settingsOpen);
         update();
         resized();
+    }
+    bool videoFeatureOn() const { return hasFeature(Feature::VideoCapture); }
+    void applyVideoSetup(VideoSetup setup) {
+        std::lock_guard lock(t.controls);
+        setup.displayId = t.videoSetup.displayId;
+        setup.regionX = t.videoSetup.regionX;
+        setup.regionY = t.videoSetup.regionY;
+        setup.regionW = t.videoSetup.regionW;
+        setup.regionH = t.videoSetup.regionH;
+        if (setup.source != VideoSourceKind::Camera)
+            setup.screenFps = setup.screenFps > 0 ? setup.screenFps : t.videoSetup.screenFps;
+        if (setup.source == VideoSourceKind::Camera || setup.source == VideoSourceKind::ScreenAndCamera)
+            setup.cameraFps = setup.cameraFps > 0 ? setup.cameraFps : t.videoSetup.cameraFps;
+        if (setup.cameraDeviceId.empty())
+            setup.cameraDeviceId = t.videoSetup.cameraDeviceId;
+        t.videoSetup = setup;
+        t.cameraDevice = String(setup.cameraDeviceId);
+        t.captureDisplay = setup.displayId;
+        t.syncVideoCapture();
+    }
+    void openVideoPanel() {
+        if (!videoFeatureOn())
+            return;
+        videoPanel.setCameras(t.videoCapture.cameras(), String(t.videoSetup.cameraDeviceId));
+        videoPanel.load(t.videoSetup);
+        videoPanel.setVisible(true);
+        videoPanel.toFront(true);
+    }
+    void refreshVideoPicture() {
+        if (!videoPicture.isVisible())
+            return;
+        if (t.videoCapture.status() == VideoCaptureStatus::Recording) {
+            videoPicture.setJpeg(t.videoCapture.livePreview().jpeg);
+            return;
+        }
+        sketch::Path tape;
+        Frame frame = -1;
+        {
+            std::lock_guard lock(t.controls);
+            tape = t.selected;
+            frame = t.playhead();
+        }
+        if (tape.empty() || frame < 0)
+            return;
+        if (frame == lastVideoPreviewFrame && videoPicture.isVisible())
+            return;
+        PreviewFrame preview;
+        if (t.videoCapture.loadPreview(tape, frame, preview)) {
+            lastVideoPreviewFrame = frame;
+            videoPicture.setJpeg(preview.jpeg);
+        } else if (frame != lastVideoPreviewFrame) {
+            lastVideoPreviewFrame = frame;
+        }
+    }
+    void syncSettingsVideoControls() {
+        const bool entitled = videoFeatureOn();
+        videoSettingsTitle.setVisible(entitled);
+        videoEnable.setVisible(entitled);
+        videoEnableHelp.setVisible(entitled);
+        videoSource.setVisible(entitled);
+        videoRate.setVisible(entitled);
+        videoResolution.setVisible(entitled);
+        videoCamera.setVisible(entitled);
+        videoSelectArea.setVisible(entitled);
+        videoApplySettings.setVisible(entitled);
+        if (!entitled)
+            return;
+        videoEnable.setToggleState(t.videoSetup.enabled, dontSendNotification);
+        videoSource.setSelectedId(int(t.videoSetup.source) + 1, dontSendNotification);
+        const bool cameraOnly = t.videoSetup.source == VideoSourceKind::Camera;
+        videoRate.setSelectedId(cameraOnly ? t.videoSetup.cameraFps : t.videoSetup.screenFps, dontSendNotification);
+        videoResolution.setSelectedId(t.videoSetup.resolution > 0 ? t.videoSetup.resolution : 1, dontSendNotification);
+        videoCamera.clear(dontSendNotification);
+        int selected = 1, index = 1;
+        for (const auto &device : t.videoCapture.cameras()) {
+            videoCamera.addItem(String(device.name), index);
+            if (device.id == t.videoSetup.cameraDeviceId)
+                selected = index;
+            ++index;
+        }
+        if (videoCamera.getNumItems() == 0)
+            videoCamera.addItem("No camera found", 1);
+        videoCamera.setSelectedId(selected, dontSendNotification);
+        const bool on = videoEnable.getToggleState();
+        const auto kind = VideoSourceKind(jlimit(0, 2, videoSource.getSelectedId() - 1));
+        videoSelectArea.setVisible(on && (kind == VideoSourceKind::Screen || kind == VideoSourceKind::ScreenAndCamera));
+        videoCamera.setVisible(on && (kind == VideoSourceKind::Camera || kind == VideoSourceKind::ScreenAndCamera));
+        videoSource.setVisible(on);
+        videoRate.setVisible(on);
+        videoResolution.setVisible(on);
     }
     static char *workspaceActionThunk(void *context, const char *action, const char *argumentsJSON, char **errorOut) {
         auto *self = static_cast<Editor *>(context);
@@ -2669,6 +2973,20 @@ class Editor final : public AudioProcessorEditor, private Timer {
             save.setVisible(showSave);
             resized();
         }
+        const bool entitled = videoFeatureOn();
+        videoButton.setVisible(controlsVisible && entitled);
+        videoStatus.setVisible(controlsVisible && entitled);
+        bool showPicture = false;
+        if (controlsVisible && entitled) {
+            videoStatus.setText(String(t.videoCapture.statusText()), dontSendNotification);
+            showPicture = t.videoSetup.enabled || t.videoCapture.hasPackage(t.selected) ||
+                          t.videoCapture.status() == VideoCaptureStatus::Recording;
+        }
+        if (videoPicture.isVisible() != showPicture) {
+            videoPicture.setVisible(showPicture);
+            resized();
+        }
+        refreshVideoPicture();
     }
 
   public:
@@ -2680,13 +2998,40 @@ class Editor final : public AudioProcessorEditor, private Timer {
         setResizeLimits(740, 480, 3840, 2160);
         show(wave, title, state, time, track, detail, record, mark, open, first, back,
              play, pause, stop, forward, last, loop, publisher, save, follow, freeRecord, newRecording, panicButton,
-             settingsButton, markersButton, label, session, meter, undo, redo, previousMark, nextMark, trash);
+             settingsButton, videoButton, videoStatus, videoPicture, markersButton, label, session, meter, undo, redo,
+             previousMark, nextMark, trash);
+        addChildComponent(videoPanel);
+        videoPanel.setVisible(false);
+        videoPicture.setVisible(false);
+        videoStatus.setJustificationType(Justification::centredLeft);
+        videoStatus.setColour(Label::textColourId, muted);
         panicButton.setTooltip(String::fromUTF8("Panic — Stop & Reset"));
         panicButton.onClick = [this] {
             t.panic();
             message = "Ready";
             update();
         };
+        videoButton.onClick = [this] { openVideoPanel(); };
+        videoPanel.onClose = [this] { videoPanel.setVisible(false); };
+        videoPanel.onApply = [this](VideoSetup setup) {
+            applyVideoSetup(setup);
+            syncSettingsVideoControls();
+            update();
+        };
+        videoPanel.onSelectArea = [this] {
+            t.videoCapture.setSetup(t.videoSetup);
+            if (t.videoCapture.selectCaptureArea()) {
+                std::lock_guard lock(t.controls);
+                t.videoSetup = t.videoCapture.setup();
+                t.captureDisplay = t.videoSetup.displayId;
+            }
+        };
+        t.videoCapture.setStatusListener([safe = Component::SafePointer<Editor>(this)] {
+            MessageManager::callAsync([safe] {
+                if (safe)
+                    safe->update();
+            });
+        });
         title.setText(sketch::brand::productName, dontSendNotification);
         mark.setColour(TextButton::buttonColourId, amber);
         mark.setColour(TextButton::textColourOffId, background);
@@ -3051,11 +3396,52 @@ class Editor final : public AudioProcessorEditor, private Timer {
                  &storageTitle, &storageHelp, &storageStatus, &storageLow, &storageLowCaption, &storageCritical,
                  &storageCriticalCaption, &storageReserve, &storageReserveCaption, &storageUnavailable, &lengthTitle,
                  &lengthHelp, &maximumLength, &triggersTitle, &markerSpace, &markerHotkey, &clearHotkey, &markerMidi,
-                 &dontAskDelete, &licenseTitle, &editionLabel, &licenseKey, &activateLicense, &deactivateLicense,
-                 &revalidateLicense, &purchasePro, &supportLink, &licenseStatus, &checkUpdates, &updateStatus,
-                 &editionOverride})
+                 &dontAskDelete, &videoSettingsTitle, &videoEnable, &videoEnableHelp, &videoSource, &videoRate,
+                 &videoResolution, &videoCamera, &videoSelectArea, &videoApplySettings, &licenseTitle, &editionLabel,
+                 &licenseKey, &activateLicense, &deactivateLicense, &revalidateLicense, &purchasePro, &supportLink,
+                 &licenseStatus, &checkUpdates, &updateStatus, &editionOverride})
             settingsPage.content.addAndMakeVisible(c);
         settingsTitle.setText("Settings", dontSendNotification);
+        videoSettingsTitle.setText("Video Capture", dontSendNotification);
+        videoEnableHelp.setText("Start and stop with audio recording", dontSendNotification);
+        videoEnableHelp.setColour(Label::textColourId, muted);
+        videoSource.addItem("Selected screen area", 1);
+        videoSource.addItem("Camera", 2);
+        videoSource.addItem("Screen and camera", 3);
+        for (int fps : {1, 2, 5, 10, 15, 30})
+            videoRate.addItem(String(fps) + " fps", fps);
+        videoResolution.addItem("480p", 480);
+        videoResolution.addItem("720p", 720);
+        videoResolution.addItem("1080p", 1080);
+        videoResolution.addItem("Original", 1);
+        videoEnable.onClick = [this] { syncSettingsVideoControls(); };
+        videoSource.onChange = [this] { syncSettingsVideoControls(); };
+        videoSelectArea.onClick = [this] {
+            t.videoCapture.setSetup(t.videoSetup);
+            if (t.videoCapture.selectCaptureArea()) {
+                std::lock_guard lock(t.controls);
+                t.videoSetup = t.videoCapture.setup();
+                t.captureDisplay = t.videoSetup.displayId;
+            }
+        };
+        videoApplySettings.onClick = [this] {
+            VideoSetup setup = t.videoSetup;
+            setup.enabled = videoEnable.getToggleState();
+            setup.source = VideoSourceKind(jlimit(0, 2, videoSource.getSelectedId() - 1));
+            const int fps = videoRate.getSelectedId() > 0 ? videoRate.getSelectedId() : 5;
+            if (setup.source == VideoSourceKind::Camera)
+                setup.cameraFps = fps;
+            else
+                setup.screenFps = fps;
+            setup.resolution = videoResolution.getSelectedId() == 1 ? 0 : videoResolution.getSelectedId();
+            const auto devices = t.videoCapture.cameras();
+            const int cameraIndex = videoCamera.getSelectedItemIndex();
+            if (isPositiveAndBelow(cameraIndex, int(devices.size())))
+                setup.cameraDeviceId = devices[size_t(cameraIndex)].id;
+            applyVideoSetup(setup);
+            message = "Video settings saved";
+            update();
+        };
         licenseTitle.setText("License", dontSendNotification);
         licenseKey.setTextToShowWhenEmpty("License key", Colours::grey);
         licenseKey.setColour(TextEditor::backgroundColourId, panel);
@@ -3304,13 +3690,14 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                      dontSendNotification);
                 licenseStatus.setText(String(LicenseManager::shared().statusMessage()),
                                       dontSendNotification);
+                syncSettingsVideoControls();
             }
             if (editorOpen)
                 closeWorkspaceEditor();
             settingsOpen = !settingsOpen;
             for (auto *c : getChildren())
                 if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
-                    c != &settingsPage && c != &recordings && c != &workspaceComponent)
+                    c != &settingsPage && c != &recordings && c != &workspaceComponent && c != &videoPanel)
                     c->setVisible(!settingsOpen);
             settingsPage.setVisible(settingsOpen);
             workspaceComponent.setVisible(false);
@@ -3413,6 +3800,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
         header.items.add(cell(time, 1.8f));
         header.items.add(FlexItem(panicButton).withWidth(square).withMinWidth(square).withFlex(0.f, 0.f, square)
                              .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
+        if (videoButton.isVisible()) {
+            header.items.add(FlexItem(videoButton).withWidth(square).withMinWidth(square).withFlex(0.f, 0.f, square)
+                                 .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
+        }
         header.items.add(cell(settingsButton, 1.2f));
         identity.items.add(cell(session, 1.4f));
         identity.items.add(cell(label, 1.5f));
@@ -3424,6 +3815,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         recordRow.items.add(cell(newRecording, 1.25f));
         recordRow.items.add(FlexItem(meter).withWidth(getHeight() * 0.03f).withFlex(0.f, 0.f, getHeight() * 0.03f)
                                 .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
+        if (videoStatus.isVisible())
+            recordRow.items.add(cell(videoStatus, 1.4f));
         recordRow.items.add(FlexItem().withFlex(1.f));
         markRow.items.add(FlexItem().withFlex(1.f));
         markRow.items.add(cell(mark, 1.2f));
@@ -3444,12 +3837,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
         column.items.add(band(header, 1.f));
         column.items.add(band(identity, 1.f));
         column.items.add(band(recordRow, 1.15f));
+        if (videoPicture.isVisible())
+            column.items.add(FlexItem(videoPicture).withFlex(4.5f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
         column.items.add(band(markRow, 1.3f));
-        column.items.add(FlexItem(wave).withFlex(8.f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        column.items.add(FlexItem(wave).withFlex(videoPicture.isVisible() ? 6.f : 8.f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
         column.items.add(band(markerRow, 1.f));
         column.items.add(band(transportRow, 1.f));
         column.items.add(band(actionRow, 1.f));
         column.performLayout(area);
+        videoPanel.setBounds(getLocalBounds());
         const auto headerBottom = column.items[0].currentBounds.getBottom();
         settingsPage.setBounds(roundToInt(padX), roundToInt(headerBottom), roundToInt(getWidth() - padX * 2.f),
                                std::max(1, roundToInt(getHeight() - headerBottom - padY)));
@@ -3516,6 +3912,27 @@ class Editor final : public AudioProcessorEditor, private Timer {
         triggerRow.items.add(cell(clearHotkey, 0.7f));
         triggerRow.items.add(cell(markerMidi, 2.2f));
         stackRow(triggerRow, 1.f);
+        if (videoFeatureOn()) {
+            FlexBox videoRow, videoQuality, videoActions;
+            videoRow.flexDirection = videoQuality.flexDirection = videoActions.flexDirection = FlexBox::Direction::row;
+            videoRow.alignItems = videoQuality.alignItems = videoActions.alignItems = FlexBox::AlignItems::stretch;
+            stack(videoSettingsTitle, 0.9f);
+            stack(videoEnable, 1.f);
+            stack(videoEnableHelp, 0.8f);
+            if (videoSource.isVisible()) {
+                stack(videoSource, 1.f);
+                if (videoSelectArea.isVisible())
+                    stack(videoSelectArea, 1.f);
+                if (videoCamera.isVisible())
+                    stack(videoCamera, 1.f);
+                videoQuality.items.add(cell(videoRate, 1.f));
+                videoQuality.items.add(cell(videoResolution, 1.f));
+                stackRow(videoQuality, 1.f);
+                videoActions.items.add(cell(videoApplySettings, 0.f).withFlex(0.f, 0.f, getWidth() * 0.22f));
+                videoActions.items.add(FlexItem().withFlex(1.f));
+                stackRow(videoActions, 1.f);
+            }
+        }
         stack(licenseTitle, 0.9f);
         stack(editionLabel, 0.7f);
         licenseRow.items.add(cell(licenseKey, 2.2f));

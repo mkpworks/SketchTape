@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>SketchTape records the camera you select alongside the audio take.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>SketchTape records a selected screen area alongside the audio take.</string>
+</dict>
+</plist>

@@ -44,6 +44,10 @@
       </div>
       <div id="editorToolOptions" class="toolbar" hidden></div>
       <div id="editorStage" tabindex="0" aria-label="Editing canvas">
+        <div id="editorVideoPlayer" hidden>
+          <img id="editorVideoFrame" alt="Video frame at playhead">
+          <p id="editorVideoLabel" class="muted">Captured video</p>
+        </div>
         <canvas id="editorWaveform" width="1024" height="180" aria-label="Recording waveform with markers"></canvas>
         <div id="editorMarkerThumbs" aria-label="Images attached to markers"></div>
         <div id="imageCanvas" hidden>

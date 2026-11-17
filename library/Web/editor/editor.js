@@ -29,6 +29,8 @@
   let boardImages = [];
   let panState = null;
   let drawPath = null;
+  let captureVideoSource = null;
+  let captureVideoRequest = 0;
 
   function notice(text, error = false) {
     const el = $('editorNotice');
@@ -567,6 +569,7 @@
       const waveform = await api('getWaveform', { id: recording.id });
       if (gen !== loadGeneration) return;
       paintWaveform(waveform.peaks || [], markers, recording.sampleRate, recording.duration || 0);
+      await loadCaptureVideo(recording.id);
       renderMarkerThumbs();
       renderInfoVisuals(editorContext.visualId || result.focusedVisual?.id);
       if (!recording.finalized) {
@@ -725,6 +728,49 @@
 
   function updatePosition(pos, dur) {
     $('editorPosition').textContent = `${duration(pos || 0)} / ${duration(dur || 0)}`;
+    refreshCaptureVideoFrame(pos || 0);
+  }
+
+  async function loadCaptureVideo(recordingId) {
+    captureVideoSource = null;
+    const player = $('editorVideoPlayer');
+    const frame = $('editorVideoFrame');
+    const label = $('editorVideoLabel');
+    if (player) player.hidden = true;
+    if (!recordingId) return;
+    try {
+      const result = await api('listVideoSources', { id: recordingId });
+      const sources = result.sources || [];
+      const capture = sources.find((s) => s.kind === 'capture' && s.available !== false) ||
+        sources.find((s) => s.kind === 'legacy') ||
+        sources.find((s) => s.available !== false);
+      if (!capture) return;
+      captureVideoSource = capture;
+      if (label) label.textContent = capture.label || 'Captured video';
+      if (player) player.hidden = false;
+      await refreshCaptureVideoFrame(0);
+    } catch (_) {
+      captureVideoSource = null;
+      if (player) player.hidden = true;
+    }
+  }
+
+  async function refreshCaptureVideoFrame(seconds) {
+    if (!captureVideoSource || !recording?.id) return;
+    const requestId = ++captureVideoRequest;
+    try {
+      const timescale = 1000;
+      const result = await api('previewVideoFrame', {
+        recordingId: recording.id,
+        sourceId: captureVideoSource.id,
+        timeValue: Math.max(0, Math.round((seconds || 0) * timescale)),
+        timescale,
+        requestId: String(requestId),
+      });
+      if (requestId !== captureVideoRequest) return;
+      if (result.previewDataUrl && $('editorVideoFrame'))
+        $('editorVideoFrame').src = result.previewDataUrl;
+    } catch (_) {}
   }
 
   document.addEventListener('keydown', (event) => {

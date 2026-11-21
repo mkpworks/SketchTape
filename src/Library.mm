@@ -3,6 +3,7 @@
 #include "Media.h"
 #include "MusicAutomation.h"
 #include "MusicalMap.h"
+#include "../shared/storage/SchemaMigration.h"
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -22,6 +23,7 @@
 @implementation SketchPreviewToken
 @end
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -207,25 +209,8 @@ struct Catalog {
         }
         try {
             sqlite3_busy_timeout(db, 3000);
-            exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-            int schemaVersion=0;
-            { Statement version(db, "PRAGMA user_version"); version.next(); schemaVersion=sqlite3_column_int(version.stmt, 0); }
-            require(schemaVersion <= 2, "Catalog was created by a newer Sketch Tape");
-            if(schemaVersion < 2) {
-            exec("BEGIN IMMEDIATE;");
-            exec("CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, "
-                 "project TEXT NOT NULL, created TEXT NOT NULL, title TEXT NOT NULL, bytes INTEGER NOT NULL, "
-                 "seconds REAL NOT NULL, favorite INTEGER NOT NULL, json TEXT NOT NULL, missing INTEGER NOT "
-                 "NULL DEFAULT 0);"
-                 "CREATE INDEX IF NOT EXISTS recording_project ON recordings(project,created);"
-                 "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text);");
-            exec("CREATE TABLE IF NOT EXISTS images(id TEXT PRIMARY KEY, metadata_path TEXT NOT NULL, relative_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, title TEXT NOT NULL, caption TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, mime_type TEXT NOT NULL, thumbnail_path TEXT NOT NULL, source_type TEXT NOT NULL, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);"
-                 "CREATE TABLE IF NOT EXISTS image_links(id TEXT PRIMARY KEY, image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE, target_type TEXT NOT NULL CHECK(target_type IN ('project','recording','marker','idea')), target_id TEXT NOT NULL, recording_id TEXT NOT NULL DEFAULT '', tape_frame INTEGER, timing_provenance TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(image_id,target_type,target_id,recording_id));"
-                 "CREATE INDEX IF NOT EXISTS images_target ON image_links(target_type,target_id,recording_id);"
-                 "CREATE TABLE IF NOT EXISTS image_tags(image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE, tag TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(image_id,tag));"
-                 "CREATE VIRTUAL TABLE IF NOT EXISTS image_search USING fts5(id UNINDEXED,text);"
-                 "PRAGMA user_version=2; COMMIT;");
-            }
+            // Phase 2: additive migrations through shared/storage (user_version → 3).
+            sketch::storage::migrateCatalog(db);
         } catch (...) {
             sqlite3_close(db);
             db = nullptr;
@@ -382,6 +367,8 @@ void transactionIndex(Catalog &c, const Path &path) {
     c.exec("BEGIN IMMEDIATE");
     try {
         index(c, path, r);
+        sketch::storage::importLegacyRecordings(c.db);
+        sketch::storage::appendChangeLog(c.db, "asset", utf(string(r[@"id"])), "updated");
         c.exec("COMMIT");
     } catch (...) {
         c.exec("ROLLBACK");
@@ -448,6 +435,32 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
             require([identifier isEqual:string(a[@"id"])], "Recording identity does not match");
         transactionIndex(c, path);
         return @{@"recording" : record(path), @"enrolled" : @YES};
+    }
+    if ([op isEqual:@"currentSequence"]) {
+        return @{@"sequence" : @(sketch::storage::currentChangeSequence(c.db))};
+    }
+    if ([op isEqual:@"changesSince"]) {
+        int64_t after = [a[@"after"] longLongValue];
+        int limit = std::clamp(a[@"limit"] ? [a[@"limit"] intValue] : 500, 1, 5000);
+        NSMutableArray *events = [NSMutableArray array];
+        Statement q(c.db,
+                    "SELECT sequence, entity_kind, entity_id, op, created_at FROM local_change_log "
+                    "WHERE sequence > ? ORDER BY sequence ASC LIMIT ?");
+        sqlite3_bind_int64(q.stmt, 1, after);
+        sqlite3_bind_int(q.stmt, 2, limit);
+        while (q.next()) {
+            [events addObject:@{
+                @"sequence" : @(sqlite3_column_int64(q.stmt, 0)),
+                @"entityKind" : q.text(1),
+                @"entityId" : q.text(2),
+                @"op" : q.text(3),
+                @"createdAt" : q.text(4)
+            }];
+        }
+        return @{
+            @"events" : events,
+            @"sequence" : @(sketch::storage::currentChangeSequence(c.db))
+        };
     }
     if ([op isEqual:@"searchLibrary"]) {
         NSString *query = [string(a[@"query"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -1143,6 +1156,174 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
             @"availableBytes" : @(space.available),
             @"totalsAreIndexed" : @YES
         };
+    }
+    if ([op isEqual:@"listLibrarySources"]) {
+        NSMutableArray *sources = [NSMutableArray array];
+        Statement q(c.db, "SELECT id, display_name, root_path, scan_status, last_scan_at, error FROM "
+                          "library_sources ORDER BY display_name COLLATE NOCASE");
+        while (q.next()) {
+            Path rootPath(utf(q.text(2)));
+            bool available = fs::exists(rootPath);
+            [sources addObject:@{
+                @"id" : q.text(0),
+                @"displayName" : q.text(1),
+                @"rootPath" : q.text(2),
+                @"scanStatus" : q.text(3),
+                @"lastScanAt" : q.text(4),
+                @"error" : q.text(5),
+                @"available" : @(available)
+            }];
+        }
+        return @{@"sources" : sources};
+    }
+    if ([op isEqual:@"addLibrarySource"]) {
+        // Path comes from the trusted native folder picker only.
+        NSString *pathArg = string(a[@"path"]);
+        require(pathArg.length > 0 && [pathArg hasPrefix:@"/"], "Source path is required");
+        Path sourcePath(utf(pathArg));
+        require(fs::is_directory(sourcePath) && !fs::is_symlink(sourcePath), "Source folder unavailable");
+        NSString *identifier = string(a[@"id"]);
+        if (!identifier.length)
+            identifier = ns(uuid());
+        NSString *name = string(a[@"displayName"]);
+        if (!name.length)
+            name = ns(sourcePath.filename().string());
+        Statement q(c.db,
+                    "INSERT INTO library_sources(id, display_name, root_path, scan_status, last_scan_at, error) "
+                    "VALUES(?,?,?,?,datetime('now'),'') "
+                    "ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, "
+                    "root_path=excluded.root_path, scan_status='idle', error=''");
+        q.bind(1, identifier);
+        q.bind(2, name);
+        q.bind(3, ns(sourcePath.string()));
+        q.bind(4, @"idle");
+        q.next();
+        sketch::storage::appendChangeLog(c.db, "source", utf(identifier), "created");
+        return @{@"id" : identifier, @"displayName" : name, @"rootPath" : ns(sourcePath.string())};
+    }
+    if ([op isEqual:@"scanLibrarySource"]) {
+        NSString *identifier = string(a[@"id"]);
+        require(identifier.length, "Source id required");
+        Statement find(c.db, "SELECT root_path FROM library_sources WHERE id=?");
+        find.bind(1, identifier);
+        require(find.next(), "Unknown library source");
+        Path sourcePath(utf(find.text(0)));
+        require(fs::exists(sourcePath), "Source is offline");
+        int indexed = 0;
+        const std::set<std::string> exts = {".wav", ".aif", ".aiff", ".caf", ".wv", ".flac", ".mp3", ".m4a"};
+        c.exec("BEGIN IMMEDIATE");
+        try {
+            for (auto &entry : fs::recursive_directory_iterator(
+                     sourcePath, fs::directory_options::skip_permission_denied)) {
+                if (!entry.is_regular_file())
+                    continue;
+                auto ext = entry.path().extension().string();
+                for (char &ch : ext)
+                    ch = (char)tolower((unsigned char)ch);
+                if (!exts.count(ext))
+                    continue;
+                auto assetId = ns(uuid());
+                auto title = ns(entry.path().stem().string());
+                Statement ins(c.db,
+                              "INSERT INTO audio_assets(id, origin, title, media_kind, duration_seconds, "
+                              "format, sample_rate, channels, created_at, status, favorite, project_id, revision) "
+                              "VALUES(?,'source',?,'audio',0,?,0,0,datetime('now'),'ready',0,'',1)");
+                ins.bind(1, assetId);
+                ins.bind(2, title);
+                ins.bind(3, ns(ext));
+                ins.next();
+                Statement loc(c.db,
+                              "INSERT INTO asset_locations(id, asset_id, kind, root_source_id, absolute_path, "
+                              "relative_path, available) VALUES(?,?, 'referenced', ?, ?, ?, 1)");
+                loc.bind(1, [assetId stringByAppendingString:@":loc"]);
+                loc.bind(2, assetId);
+                loc.bind(3, identifier);
+                loc.bind(4, ns(entry.path().string()));
+                loc.bind(5, ns(entry.path().lexically_relative(sourcePath).string()));
+                loc.next();
+                sketch::storage::appendChangeLog(c.db, "asset", utf(assetId), "created");
+                indexed++;
+                if (indexed >= 5000)
+                    break; // bounded first pass; resume via jobs later
+            }
+            Statement upd(c.db, "UPDATE library_sources SET scan_status='idle', last_scan_at=datetime('now'), "
+                                "error='' WHERE id=?");
+            upd.bind(1, identifier);
+            upd.next();
+            c.exec("COMMIT");
+        } catch (...) {
+            c.exec("ROLLBACK");
+            throw;
+        }
+        return @{@"id" : identifier, @"indexed" : @(indexed)};
+    }
+    if ([op isEqual:@"importAudio"]) {
+        NSArray *paths = a[@"paths"];
+        require([paths isKindOfClass:NSArray.class], "Import paths required");
+        int count = 0;
+        for (id item in paths) {
+            require([item isKindOfClass:NSString.class], "Invalid import path");
+            Path src(utf((NSString *)item));
+            require(fs::is_regular_file(src), "Import file missing");
+            auto destDir = root / ("Import-" + uuid());
+            fs::create_directories(destDir);
+            auto dest = destDir / src.filename();
+            fs::copy_file(src, dest);
+            auto recordingId = ns(uuid());
+            auto manifest = [@{
+                @"version" : @1,
+                @"recording" : recordingId,
+                @"createdUTC" : now(),
+                @"sampleRate" : @48000,
+                @"channels" : @2,
+                @"frames" : @0,
+                @"status" : @"final",
+                @"importedFrom" : ns(src.string()),
+                @"originalFileName" : ns(src.filename().string())
+            } mutableCopy];
+            durableWrite(destDir / "recording.json", manifest);
+            transactionIndex(c, destDir);
+            count++;
+        }
+        return @{@"count" : @(count)};
+    }
+    if ([op isEqual:@"saveClip"]) {
+        NSString *assetId = string(a[@"id"]);
+        auto path = resolve(c, root, assetId);
+        int64_t start = [a[@"startFrame"] longLongValue];
+        int64_t end = [a[@"endFrame"] longLongValue];
+        require(end > start, "Clip range invalid");
+        NSString *name = string(a[@"name"]);
+        if (!name.length)
+            name = @"Clip";
+        NSString *segmentId = ns(uuid());
+        Statement q(c.db,
+                    "INSERT INTO segments(id, asset_id, start_frame, end_frame, name, kind, revision) "
+                    "VALUES(?,?,?,?,?,'clip',1)");
+        q.bind(1, segmentId);
+        q.bind(2, assetId);
+        sqlite3_bind_int64(q.stmt, 3, start);
+        sqlite3_bind_int64(q.stmt, 4, end);
+        q.bind(5, name);
+        q.next();
+        sketch::storage::appendChangeLog(c.db, "segment", utf(segmentId), "created");
+        (void)path;
+        return @{@"segmentId" : segmentId, @"assetId" : assetId, @"startFrame" : @(start), @"endFrame" : @(end)};
+    }
+    if ([op isEqual:@"exportSelection"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        int64_t start = [a[@"startFrame"] longLongValue];
+        int64_t end = [a[@"endFrame"] longLongValue];
+        require(end > start, "Selection range invalid");
+        Path destination;
+        NSString *destArg = string(a[@"destination"]);
+        if (destArg.length)
+            destination = Path(utf(destArg));
+        else {
+            destination = uniqueExportPath(path / "Exports", exportBasename(string(a[@"title"]), @"wav"));
+        }
+        exportWave(path, {start, end}, destination);
+        return @{@"path" : ns(destination.string()), @"startFrame" : @(start), @"endFrame" : @(end)};
     }
     throw std::runtime_error("Unsupported library operation");
 }

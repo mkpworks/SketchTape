@@ -111,9 +111,9 @@
       <h1>Library</h1>
     </div>
     <nav class="page-nav" aria-label="Primary">
-      <button type="button" id="navLibrary" class="nav active" aria-current="page">Library</button>
+      <button type="button" id="navLibrary" class="nav active" aria-current="page">Record</button>
       <button type="button" id="navSearch" class="nav">Search</button>
-      <button type="button" id="navSettings" class="nav">Settings</button>
+      <button type="button" id="navSettings" class="nav" title="Settings">Settings</button>
     </nav>
     <div class="toolbar">
       <button type="button" id="choose">Choose library…</button>
@@ -129,6 +129,7 @@
     <aside id="sidebar" class="sidebar">
       <button type="button" id="sidebarToggle" aria-expanded="true" aria-controls="sidebarBody">Sidebar</button>
       <div id="sidebarBody">
+        <p class="muted record-hint">Standalone capture uses the native Record panel. This page browses and annotates the shared library.</p>
         <h2>Browse</h2>
         <button type="button" id="filterRecent" class="side-btn">Recent</button>
         <button type="button" id="filterFavorites" class="side-btn">Favorites</button>
@@ -196,7 +197,7 @@
     <div class="search-shell">
       <label class="search-field">
         <span class="visually-hidden">Search library</span>
-        <input id="search" type="search" placeholder="Search recordings, images, notes, projects, and tags" aria-label="Search library">
+        <input id="search" type="search" placeholder="Search by words, emoji tags, or leave blank to browse" aria-label="Search library">
       </label>
       <div class="toolbar filters">
         <select id="searchType" aria-label="Type filter">
@@ -205,22 +206,42 @@
           <option value="visual">Images</option>
         </select>
         <select id="searchProject" aria-label="Project filter"><option value="">All projects</option></select>
+        <select id="searchSort" aria-label="Sort">
+          <option value="relevance">Relevance</option>
+          <option value="date">Newest</option>
+          <option value="title">Title</option>
+        </select>
         <label class="check"><input id="searchFavorites" type="checkbox"> Favorites</label>
       </div>
+      <div id="activeTagFilters" class="filter-row" aria-label="Active tag filters"></div>
       <div id="searchHits" class="search-results" role="list"></div>
     </div>
   </section>
 
   <section id="settingsPage" class="page" hidden>
     <div class="settings-shell">
+      <h2>Text size</h2>
+      <label class="text-size-control">
+        <span id="textSizeLabel">100%</span>
+        <input id="textSize" type="range" min="75" max="200" step="5" value="100" aria-label="Text size">
+      </label>
+      <p class="muted">One control for UI text. Stored on this Mac only; does not sync.</p>
       <h2>Library</h2>
       <p id="root" class="muted"></p>
       <p id="storage" class="muted"></p>
       <p id="imageStorage" class="muted"></p>
+      <p id="agentStatus" class="muted">Library agent: checking…</p>
       <div class="toolbar">
         <button type="button" id="refresh">Refresh index</button>
         <button type="button" id="rebuild">Rebuild index</button>
       </div>
+      <h2>Library sources</h2>
+      <p class="muted">Index folders in place without copying. Import copies into the managed library.</p>
+      <div class="toolbar">
+        <button type="button" id="addLibrarySource">Add Library Source…</button>
+        <button type="button" id="importAudio">Import Audio…</button>
+      </div>
+      <div id="librarySources" class="source-list"></div>
       <h2>Import</h2>
       <label class="check"><input id="stripImageMetadata" type="checkbox"> Remove imported EXIF/location metadata</label>
       <p class="muted">Screen Recording permission is requested only when you use Capture.</p>

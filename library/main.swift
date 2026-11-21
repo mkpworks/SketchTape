@@ -240,7 +240,34 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             let state: [String: Any] = ["position": player?.currentTime ?? 0, "duration": player?.duration ?? 0, "playing": (player?.isPlaying ?? false) as Bool]
             replyHandler(state, nil); return
         }
-        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction", "getImageCanvas", "saveImageCanvas"]
+        if operation == "addLibrarySource" {
+            let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+            panel.message = "Choose a folder to index in place (files are not copied)."
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK, let url = panel.url else { replyHandler(["cancelled": true], nil); return }
+                self.dispatchNative(operation: "addLibrarySource", arguments: ["path": url.path, "displayName": url.lastPathComponent], replyHandler: { result, error in
+                    if let error { replyHandler(nil, error); return }
+                    if let id = (result as? [String: Any])?["id"] as? String {
+                        self.dispatchNative(operation: "scanLibrarySource", arguments: ["id": id], replyHandler: replyHandler)
+                    } else {
+                        replyHandler(result, nil)
+                    }
+                })
+            }
+            return
+        }
+        if operation == "importAudio" {
+            let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
+            panel.allowedContentTypes = [.audio, .wav, .aiff, .mpeg4Audio]
+            panel.message = "Import copies selected audio into the SketchTape library."
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK else { replyHandler(["cancelled": true], nil); return }
+                let paths = panel.urls.map(\.path)
+                self.dispatchNative(operation: "importAudio", arguments: ["paths": paths], replyHandler: replyHandler)
+            }
+            return
+        }
+        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction", "getImageCanvas", "saveImageCanvas", "currentSequence", "changesSince", "listLibrarySources", "addLibrarySource", "scanLibrarySource", "importAudio", "saveClip", "exportSelection"]
         guard allowed.contains(operation) else { replyHandler(nil, "Unsupported operation"); return }
         if operation == "exportWave" || operation == "exportAAC" ||
             (operation == "createJob" && ["exportWave", "exportAAC"].contains(arguments["jobOperation"] as? String ?? "")) {

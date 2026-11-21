@@ -1,10 +1,12 @@
 #include "StandaloneRecorderBridge.h"
 #include "Recorder.h"
+#include "../shared/agent/CatalogRegistration.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct StandaloneRecorderState {
@@ -55,18 +57,42 @@ int sketch_standalone_recorder_start(SketchStandaloneRecorder handle, const char
         return 0;
     }
 }
+static void publishStandaloneTake(StandaloneRecorderState *state) {
+    if (!state || state->folder.empty() || state->settings.root.empty())
+        return;
+    const auto root = state->settings.root.string();
+    const auto path = state->folder;
+    const auto title = state->settings.label;
+    std::thread([root, path, title] {
+        sketch::agent::registerFinalizedRecording(root, path, title);
+    }).detach();
+}
 void sketch_standalone_recorder_stop(SketchStandaloneRecorder handle) {
     auto *state = static_cast<StandaloneRecorderState *>(handle);
     if (!state) return;
-    std::lock_guard lock(state->mutex);
-    state->recorder.stop();
+    bool wasBusy = false;
+    {
+        std::lock_guard lock(state->mutex);
+        wasBusy = state->recorder.busy();
+        if (wasBusy)
+            state->folder = state->recorder.folder().string();
+        state->recorder.stop();
+    }
+    if (wasBusy)
+        publishStandaloneTake(state);
 }
 void sketch_standalone_recorder_finish(SketchStandaloneRecorder handle) {
     auto *state = static_cast<StandaloneRecorderState *>(handle);
     if (!state) return;
-    std::lock_guard lock(state->mutex);
-    state->recorder.finish();
-    state->folder = state->recorder.folder().string();
+    bool wasBusy = false;
+    {
+        std::lock_guard lock(state->mutex);
+        wasBusy = state->recorder.busy();
+        state->recorder.finish();
+        state->folder = state->recorder.folder().string();
+    }
+    if (wasBusy)
+        publishStandaloneTake(state);
 }
 void sketch_standalone_recorder_set_paused(SketchStandaloneRecorder handle, int paused) {
     auto *state = static_cast<StandaloneRecorderState *>(handle);

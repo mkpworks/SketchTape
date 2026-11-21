@@ -1,5 +1,7 @@
 #include "Plugin.h"
 #include "Storage.h"
+#include "../shared/agent/CatalogRegistration.h"
+#include <thread>
 using namespace juce;
 using namespace sketch;
 struct Tape::MidiMarkerDispatch : MidiInputCallback, std::enable_shared_from_this<MidiMarkerDispatch> {
@@ -69,22 +71,36 @@ bool Tape::isBusesLayoutSupported(const BusesLayout &l) const {
            (set == AudioChannelSet::mono() || set == AudioChannelSet::stereo());
 }
 void Tape::prepareToPlay(double rate, int) {
-    std::lock_guard lock(controls);
-    int channels = getTotalNumInputChannels();
-    if (settings.rate != rate || settings.channels != channels) {
-        preview.stop();
-        recorder.stop();
+    sketch::Path finalized;
+    {
+        std::lock_guard lock(controls);
+        int channels = getTotalNumInputChannels();
+        if (settings.rate != rate || settings.channels != channels) {
+            if (recorder.busy())
+                finalized = recorder.folder();
+            preview.stop();
+            recorder.stop();
+        }
+        recorder.interrupt();
+        settings.rate = rate;
+        settings.channels = channels;
     }
-    recorder.interrupt();
-    settings.rate = rate;
-    settings.channels = channels;
+    if (!finalized.empty())
+        publishFinalizedTake(finalized);
 }
 void Tape::releaseResources() {
-    std::lock_guard lock(controls);
-    hostTransportStopped = false;
-    preview.stop();
-    videoCapture.stop();
-    recorder.stop();
+    sketch::Path finalized;
+    {
+        std::lock_guard lock(controls);
+        if (recorder.busy())
+            finalized = recorder.folder();
+        hostTransportStopped = false;
+        preview.stop();
+        videoCapture.stop();
+        recorder.stop();
+    }
+    if (!finalized.empty())
+        publishFinalizedTake(finalized);
 }
 void Tape::updateTrackProperties(const TrackProperties &props) {
     std::lock_guard lock(controls);
@@ -112,23 +128,50 @@ void Tape::toggleRecording() {
         toggleCapture();
     }
 }
+void Tape::publishFinalizedTake(const sketch::Path &tapeFolder) {
+    if (tapeFolder.empty())
+        return;
+    const auto root = settings.root.string();
+    const auto path = tapeFolder.string();
+    const auto title = settings.label;
+    // Worker already joined in stop()/finish(); never call from processBlock.
+    std::thread([root, path, title] {
+        sketch::agent::registerFinalizedRecording(root, path, title);
+    }).detach();
+}
 void Tape::newRecording() {
+    sketch::Path finalized;
+    {
+        std::lock_guard lock(controls);
+        const bool open = recorder.busy();
+        if (open)
+            finalized = recorder.folder();
+        videoCapture.stop();
+        recorder.stop();
+    }
+    if (!finalized.empty())
+        publishFinalizedTake(finalized);
     std::lock_guard lock(controls);
-    videoCapture.stop();
-    recorder.stop();
     toggleCapture();
 }
 void Tape::panic() {
-    std::lock_guard lock(controls);
-    const bool open = recorder.busy();
-    const auto head = open && recorder.elapsed() > 0 ? recorder.elapsed() - 1 : sketch::Frame{-1};
-    videoCapture.panicStop();
-    recorder.finish();
-    if (!open)
-        return;
-    preview.stop();
-    if (head >= 0)
-        preview.position = head;
+    sketch::Path finalized;
+    {
+        std::lock_guard lock(controls);
+        const bool open = recorder.busy();
+        const auto head = open && recorder.elapsed() > 0 ? recorder.elapsed() - 1 : sketch::Frame{-1};
+        if (open)
+            finalized = recorder.folder();
+        videoCapture.panicStop();
+        recorder.finish();
+        if (!open)
+            return;
+        preview.stop();
+        if (head >= 0)
+            preview.position = head;
+    }
+    if (!finalized.empty())
+        publishFinalizedTake(finalized);
 }
 void Tape::trashRecording(const sketch::Path &path) {
     std::lock_guard lock(controls);
@@ -150,31 +193,38 @@ void Tape::trashRecording(const sketch::Path &path) {
     }
 }
 void Tape::toggleCapture() {
-    std::lock_guard lock(controls);
-    if (recorder.busy()) {
-        videoCapture.stop();
-        recorder.stop();
-        return;
-    }
-    auto s = settings;
-    if (s.label.empty())
-        s.label = hostName.empty() ? "Track" : hostName;
-    s.cap = std::llround(minutes * 60 * s.rate);
-    if (recorder.start(s)) {
-        preview.stop();
-        selected = recorder.folder();
-        range = {};
-        pin = -1;
-        syncVideoCapture();
-        if (videoSetup.enabled && hasFeature(Feature::VideoCapture)) {
-            try {
-                const auto info = inspect(selected);
-                videoCapture.start(selected, info.id, settings.rate);
-            } catch (...) {
-                videoCapture.start(selected, {}, settings.rate);
+    sketch::Path finalized;
+    {
+        std::lock_guard lock(controls);
+        if (recorder.busy()) {
+            finalized = recorder.folder();
+            videoCapture.stop();
+            recorder.stop();
+        } else {
+            auto s = settings;
+            if (s.label.empty())
+                s.label = hostName.empty() ? "Track" : hostName;
+            s.cap = std::llround(minutes * 60 * s.rate);
+            if (recorder.start(s)) {
+                preview.stop();
+                selected = recorder.folder();
+                range = {};
+                pin = -1;
+                syncVideoCapture();
+                if (videoSetup.enabled && hasFeature(Feature::VideoCapture)) {
+                    try {
+                        const auto info = inspect(selected);
+                        videoCapture.start(selected, info.id, settings.rate);
+                    } catch (...) {
+                        videoCapture.start(selected, {}, settings.rate);
+                    }
+                }
             }
+            return;
         }
     }
+    if (!finalized.empty())
+        publishFinalizedTake(finalized);
 }
 std::optional<Frame> Tape::addMarker() {
     std::lock_guard lock(controls);

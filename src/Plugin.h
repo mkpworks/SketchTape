@@ -96,6 +96,8 @@ class Tape final : public juce::AudioProcessor {
   private:
     struct MidiMarkerDispatch;
     void processMidiMarks();
+    // Off the audio thread only: agent register or durable spool after finalize.
+    void publishFinalizedTake(const sketch::Path &tapeFolder);
     std::atomic<bool> hostTransportStopped{false};
     juce::String markerMidiDevice;
     std::shared_ptr<MidiMarkerDispatch> midiDispatch;

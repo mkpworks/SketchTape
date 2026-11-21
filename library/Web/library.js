@@ -406,6 +406,16 @@ function showPage(name) {
   if (name === 'settings') refreshSettings();
 }
 
+function applyTextSize(percent) {
+  const value = Math.min(200, Math.max(75, Number(percent) || 100));
+  document.documentElement.style.setProperty('--text-scale', String(value / 100));
+  const label = $('textSizeLabel');
+  if (label) label.textContent = `${value}%`;
+  const slider = $('textSize');
+  if (slider && Number(slider.value) !== value) slider.value = String(value);
+  try { localStorage.setItem('sketchtape.textSize', String(value)); } catch (_) {}
+}
+
 async function refreshSettings() {
   try {
     const stats = await api('getStorageStatistics', { projectId: '' });
@@ -413,9 +423,45 @@ async function refreshSettings() {
     const images = await api('imageStorageStatistics');
     $('imageStorage').textContent = `${images.count} images · originals ${bytes(images.originalBytes)} · previews ${bytes(images.cacheBytes)} · ${images.missing} missing`;
     $('root').textContent = context.root || '';
+    try {
+      const seq = await api('currentSequence');
+      $('agentStatus').textContent = `Change sequence: ${seq.sequence ?? 0} (shared catalog live updates)`;
+    } catch (_) {
+      $('agentStatus').textContent = 'Library agent sequence unavailable; local catalog still works.';
+    }
+    try {
+      const sources = await api('listLibrarySources');
+      const host = $('librarySources');
+      host.replaceChildren();
+      for (const s of sources.sources || []) {
+        const row = document.createElement('div');
+        row.className = 'source-row';
+        row.innerHTML = `<strong>${s.displayName || s.id}</strong><div class="muted">${s.rootPath || ''} · ${s.scanStatus || 'idle'}${s.available === false ? ' · offline' : ''}</div>`;
+        host.appendChild(row);
+      }
+      if (!(sources.sources || []).length) {
+        host.textContent = 'No external sources yet.';
+      }
+    } catch (_) {
+      $('librarySources').textContent = 'Sources API not available in this build path.';
+    }
     await jobs();
   } catch (e) {
     notice(String(e), true);
+  }
+}
+
+let changeSequence = 0;
+async function pollLibraryChanges() {
+  try {
+    const result = await api('changesSince', { after: changeSequence, limit: 200 });
+    if (typeof result.sequence === 'number') changeSequence = result.sequence;
+    if ((result.events || []).length) {
+      await list();
+      if (currentPage === 'search' && searchQuery) await runSearch();
+    }
+  } catch (_) {
+    /* agent optional */
   }
 }
 
@@ -534,6 +580,23 @@ window.refreshLibraryGrid = list;
 $('navLibrary').onclick = () => showPage('library');
 $('navSearch').onclick = () => showPage('search');
 $('navSettings').onclick = () => showPage('settings');
+try {
+  applyTextSize(localStorage.getItem('sketchtape.textSize') || 100);
+} catch (_) {
+  applyTextSize(100);
+}
+$('textSize')?.addEventListener('input', (e) => applyTextSize(e.target.value));
+$('addLibrarySource')?.addEventListener('click', run(async () => {
+  await api('addLibrarySource');
+  await refreshSettings();
+  toast('Library source registered');
+}));
+$('importAudio')?.addEventListener('click', run(async () => {
+  const result = await api('importAudio');
+  await list();
+  toast(result?.count ? `Imported ${result.count} file(s)` : 'Import finished');
+}));
+setInterval(pollLibraryChanges, 750);
 $('sidebarToggle').onclick = () => {
   const page = $('libraryPage');
   const collapsed = page.classList.toggle('sidebar-collapsed');

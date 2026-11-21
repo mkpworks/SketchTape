@@ -79,16 +79,40 @@ target_include_directories(feature_tests PRIVATE src)
 target_compile_definitions(feature_tests PRIVATE SKETCHTAPE_DEVELOPMENT=1)
 add_test(NAME features COMMAND feature_tests)
 
+# Phase 1 shared domain/service contract tests (in-memory; no AU behavior change).
+add_executable(service_contract_tests tests/contracts/ServiceContracts.cpp)
+target_include_directories(service_contract_tests PRIVATE src shared)
+target_compile_definitions(service_contract_tests PRIVATE SKETCHTAPE_DEVELOPMENT=1)
+add_test(NAME service_contracts COMMAND service_contract_tests)
+
 add_executable(video_clock_tests tests/VideoClock.cpp)
 target_link_libraries(video_clock_tests PRIVATE recorder)
 add_test(NAME video_clock COMMAND video_clock_tests)
 
 # Shared, non-real-time library service. Tape folders remain authoritative.
 find_package(SQLite3 REQUIRED)
-add_library(sketch_library STATIC src/Library.mm src/WorkspaceHost.mm src/StandaloneRecorderBridge.mm)
+add_library(sketch_storage STATIC shared/storage/SchemaMigration.cpp)
+target_include_directories(sketch_storage PUBLIC shared src)
+target_link_libraries(sketch_storage PUBLIC SQLite::SQLite3)
+
+add_library(sketch_agent STATIC
+  shared/agent/RegistrationSpool.cpp
+  shared/agent/LibraryAgentServer.cpp)
+target_include_directories(sketch_agent PUBLIC shared src)
+target_link_libraries(sketch_agent PUBLIC sketch_storage)
+
+add_executable(sketchtape_library_agent mac-library-agent/main.cpp)
+target_link_libraries(sketchtape_library_agent PRIVATE sketch_agent)
+
+add_executable(library_agent_tests tests/contracts/LibraryAgent.cpp)
+target_link_libraries(library_agent_tests PRIVATE sketch_agent)
+add_test(NAME library_agent COMMAND library_agent_tests)
+
+add_library(sketch_library STATIC src/Library.mm src/WorkspaceHost.mm src/StandaloneRecorderBridge.mm
+  shared/agent/CatalogRegistration.cpp)
 set_source_files_properties(src/Library.mm src/WorkspaceHost.mm src/StandaloneRecorderBridge.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_include_directories(sketch_library PUBLIC src)
-target_link_libraries(sketch_library PUBLIC recorder SQLite::SQLite3
+target_include_directories(sketch_library PUBLIC src shared)
+target_link_libraries(sketch_library PUBLIC recorder sketch_storage sketch_agent SQLite::SQLite3
   "-framework Foundation" "-framework ImageIO" "-framework CoreGraphics"
   "-framework WebKit" "-framework AVFoundation" "-framework AppKit" "-framework QuartzCore"
   "-framework CoreMedia")
@@ -97,6 +121,22 @@ add_executable(library_tests tests/Library.mm)
 set_source_files_properties(tests/Library.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(library_tests PRIVATE sketch_library)
 add_test(NAME library COMMAND library_tests)
+
+add_executable(schema_migration_tests tests/contracts/SchemaMigration.cpp)
+target_link_libraries(schema_migration_tests PRIVATE sketch_storage)
+add_test(NAME schema_migration COMMAND schema_migration_tests)
+
+add_executable(analyzer_tests tests/contracts/Analyzers.cpp shared/analyzers/DspAnalyzer.cpp)
+target_include_directories(analyzer_tests PRIVATE shared src)
+add_test(NAME analyzers COMMAND analyzer_tests)
+
+add_executable(search_plan_tests tests/contracts/SearchPlan.cpp shared/search/QueryPlan.cpp)
+target_include_directories(search_plan_tests PRIVATE shared src)
+add_test(NAME search_plan COMMAND search_plan_tests)
+
+add_executable(catalog_registration_tests tests/contracts/CatalogRegistration.cpp)
+target_link_libraries(catalog_registration_tests PRIVATE sketch_library)
+add_test(NAME catalog_registration COMMAND catalog_registration_tests)
 
 set(SKETCH_LIBRARY_APP "${CMAKE_BINARY_DIR}/SketchTape Library.app")
 set(SKETCH_LIBRARY_BIN "${SKETCH_LIBRARY_APP}/Contents/MacOS/SketchTapeLibrary")
@@ -109,10 +149,10 @@ add_custom_command(OUTPUT "${SKETCH_LIBRARY_BIN}"
   COMMAND /usr/bin/xcrun swiftc -sdk "${CMAKE_OSX_SYSROOT}" -module-cache-path "${CMAKE_BINARY_DIR}/SwiftModuleCache" -target arm64-apple-macos13.0 -swift-version 5 -O
     -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
     -import-objc-header "${CMAKE_CURRENT_SOURCE_DIR}/library/Bridge.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/library/main.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Attachments.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Screenshot.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/StandaloneCapture.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/RecorderPanel.swift" "$<TARGET_FILE:sketch_library>" "$<TARGET_FILE:recorder>" "$<TARGET_FILE:wavpack>"
+    "${CMAKE_CURRENT_SOURCE_DIR}/library/main.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Attachments.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Screenshot.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/StandaloneCapture.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/RecorderPanel.swift" "$<TARGET_FILE:sketch_library>" "$<TARGET_FILE:sketch_agent>" "$<TARGET_FILE:sketch_storage>" "$<TARGET_FILE:recorder>" "$<TARGET_FILE:wavpack>"
     -lc++ -lsqlite3 -framework Foundation -framework AudioToolbox -framework ImageIO -framework CoreGraphics -framework WebKit -framework AVFoundation -framework AppKit -framework ScreenCaptureKit -framework CoreAudio -o "${SKETCH_LIBRARY_BIN}"
   COMMAND /usr/bin/codesign --force --sign - --timestamp=none "${SKETCH_LIBRARY_APP}"
-  DEPENDS sketch_library recorder library/main.swift library/Attachments.swift library/Screenshot.swift library/StandaloneCapture.swift library/RecorderPanel.swift library/Bridge.h src/WorkspaceHost.h src/StandaloneRecorderBridge.h ${SKETCH_LIBRARY_PLIST} ${SKETCH_LIBRARY_WEB} VERBATIM)
+  DEPENDS sketch_library sketch_agent sketch_storage recorder library/main.swift library/Attachments.swift library/Screenshot.swift library/StandaloneCapture.swift library/RecorderPanel.swift library/Bridge.h src/WorkspaceHost.h src/StandaloneRecorderBridge.h ${SKETCH_LIBRARY_PLIST} ${SKETCH_LIBRARY_WEB} VERBATIM)
 add_custom_target(library_app ALL DEPENDS "${SKETCH_LIBRARY_BIN}")
 add_executable(media_tests tests/Media.cpp)
 target_link_libraries(media_tests PRIVATE recorder)
@@ -132,8 +172,8 @@ add_custom_command(OUTPUT "${SKETCH_CLIPBOARD_TEST}"
     -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
     -import-objc-header "${CMAKE_CURRENT_SOURCE_DIR}/library/Bridge.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/library/main.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Attachments.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/Screenshot.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/StandaloneCapture.swift" "${CMAKE_CURRENT_SOURCE_DIR}/library/RecorderPanel.swift" "${CMAKE_CURRENT_SOURCE_DIR}/tests/Clipboard.swift"
-    "$<TARGET_FILE:sketch_library>" "$<TARGET_FILE:recorder>" "$<TARGET_FILE:wavpack>"
+    "$<TARGET_FILE:sketch_library>" "$<TARGET_FILE:sketch_agent>" "$<TARGET_FILE:sketch_storage>" "$<TARGET_FILE:recorder>" "$<TARGET_FILE:wavpack>"
     -lc++ -lsqlite3 -framework Foundation -framework AudioToolbox -framework ImageIO -framework CoreGraphics -framework WebKit -framework AVFoundation -framework AppKit -framework ScreenCaptureKit -framework CoreAudio -o "${SKETCH_CLIPBOARD_TEST}"
-  DEPENDS sketch_library recorder library/main.swift library/Attachments.swift library/Screenshot.swift library/StandaloneCapture.swift library/RecorderPanel.swift tests/Clipboard.swift library/Bridge.h VERBATIM)
+  DEPENDS sketch_library sketch_agent sketch_storage recorder library/main.swift library/Attachments.swift library/Screenshot.swift library/StandaloneCapture.swift library/RecorderPanel.swift tests/Clipboard.swift library/Bridge.h VERBATIM)
 add_custom_target(clipboard_test_binary ALL DEPENDS "${SKETCH_CLIPBOARD_TEST}")
 add_test(NAME clipboard COMMAND "${SKETCH_CLIPBOARD_TEST}")

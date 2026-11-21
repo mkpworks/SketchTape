@@ -8,9 +8,20 @@
   --mint:#98dbc4;
   --accent:var(--mint);
   --danger:#ffaaa0;
+  --text-scale:1;
+  --base-font:14px;
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px -apple-system,BlinkMacSystemFont,sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);font:calc(var(--base-font) * var(--text-scale)) -apple-system,BlinkMacSystemFont,sans-serif}
+.record-hint{font-size:0.9em;line-height:1.35;margin:0 0 10px}
+.text-size-control{display:flex;flex-direction:column;gap:8px;max-width:320px}
+.source-list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.source-row{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
+@media (max-width:900px){
+  #libraryPage{grid-template-columns:1fr}
+  .sidebar{border-right:0;border-bottom:1px solid var(--line)}
+  .app-header{padding:12px 16px}
+}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}
 .muted{color:var(--muted)}
 .hint{padding:8px 20px;color:var(--muted);background:#22342f}

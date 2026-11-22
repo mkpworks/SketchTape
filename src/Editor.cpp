@@ -1185,10 +1185,17 @@ class VideoPicture final : public Component {
   public:
     void setJpeg(const std::vector<uint8_t> &bytes) {
         if (bytes.empty()) {
+            if (!image.isValid() && lastBytes.empty())
+                return;
+            lastBytes.clear();
             image = {};
             repaint();
             return;
         }
+        if (bytes.size() == lastBytes.size() &&
+            std::equal(bytes.begin(), bytes.end(), lastBytes.begin()))
+            return;
+        lastBytes = bytes;
         image = ImageFileFormat::loadFrom(bytes.data(), bytes.size());
         repaint();
     }
@@ -1207,6 +1214,7 @@ class VideoPicture final : public Component {
 
   private:
     Image image;
+    std::vector<uint8_t> lastBytes;
 };
 
 class VideoSettingsPanel final : public Component {
@@ -1763,6 +1771,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
     ComboBox videoSource, videoRate, videoResolution, videoCamera;
     TextButton videoSelectArea{"Select capture area..."}, videoApplySettings{"Copy settings"};
     Frame lastVideoPreviewFrame = -1;
+    sketch::Path videoPackageTape;
+    bool videoPackageKnown = false;
+    bool videoPackagePresent = false;
+    String lastVideoStatusText;
+    double nextVideoPreviewLoad = 0;
     RecordingsTable recordings;
     Label settingsTitle, originTitle, originHelp, folderTitle, folderPath, lengthTitle, lengthHelp;
     Label triggersTitle, licenseTitle, licenseStatus, editionLabel, updateStatus;
@@ -1853,10 +1866,31 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoPanel.setVisible(true);
         videoPanel.toFront(true);
     }
+    bool tapeHasVideoPackage(const sketch::Path &tape) {
+        if (tape.empty()) {
+            videoPackageTape.clear();
+            videoPackageKnown = false;
+            videoPackagePresent = false;
+            return false;
+        }
+        if (videoPackageKnown && tape == videoPackageTape)
+            return videoPackagePresent;
+        videoPackageTape = tape;
+        videoPackageKnown = true;
+        videoPackagePresent = t.videoCapture.hasPackage(tape);
+        return videoPackagePresent;
+    }
+    void invalidateVideoPackageCache() {
+        videoPackageKnown = false;
+        videoPackagePresent = false;
+        lastVideoPreviewFrame = -1;
+        nextVideoPreviewLoad = 0;
+    }
     void refreshVideoPicture() {
         if (!videoPicture.isVisible())
             return;
-        if (t.videoCapture.status() == VideoCaptureStatus::Recording) {
+        if (t.videoCapture.status() == VideoCaptureStatus::Recording ||
+            t.videoCapture.status() == VideoCaptureStatus::Finalizing) {
             videoPicture.setJpeg(t.videoCapture.livePreview().jpeg);
             return;
         }
@@ -1869,13 +1903,18 @@ class Editor final : public AudioProcessorEditor, private Timer {
         }
         if (tape.empty() || frame < 0)
             return;
-        if (frame == lastVideoPreviewFrame && videoPicture.isVisible())
+        if (frame == lastVideoPreviewFrame)
             return;
+        const double now = Time::getMillisecondCounterHiRes();
+        // AVAssetImageGenerator is too heavy for the message thread at timer rate.
+        if (now < nextVideoPreviewLoad)
+            return;
+        nextVideoPreviewLoad = now + 200.0;
         PreviewFrame preview;
         if (t.videoCapture.loadPreview(tape, frame, preview)) {
             lastVideoPreviewFrame = frame;
             videoPicture.setJpeg(preview.jpeg);
-        } else if (frame != lastVideoPreviewFrame) {
+        } else {
             lastVideoPreviewFrame = frame;
         }
     }
@@ -2157,7 +2196,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         markerMidi.setSelectedId(selectedId, dontSendNotification);
     }
     void seekTo(Frame target) {
-        cancelPlayRecovery();
         const Frame frames = wave.info.frames;
         if (frames <= 0)
             return;
@@ -2176,7 +2214,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
     // A point left by a click is not a selection. Playing must not pull this
     // destination back to that point when the preview loop is on.
     void returnToStart() {
-        cancelPlayRecovery();
         std::lock_guard lock(t.controls);
         const Frame frames = wave.info.frames;
         if (frames <= 0)
@@ -2226,9 +2263,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         t.preview.play(t.selected, wave.info, cue.range, cue.start);
         return t.preview.playing.load() && !t.preview.readFailed.load();
     }
-    void cancelPlayRecovery() { playRecoveryStage = 0; }
-    // Play the sample under the playhead. If that frame is off the recording, or the
-    // transport does not start, measure the tape and try again from the beginning.
+    // Play the sample under the playhead. If that frame is off the recording, measure once
+    // and try the beginning. No idle retry loop — work happens only on this click.
     void startPlayheadPlayback(bool keepPause) {
         const bool paused = keepPause && t.preview.paused.load() && t.preview.playing.load();
         const Frame head = t.playhead();
@@ -2244,46 +2280,19 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (started && paused)
             t.preview.paused = true;
         if (!started) {
-            cancelPlayRecovery();
             if (t.selected.empty() || wave.info.frames <= 0)
                 message = "Nothing recorded to play yet";
             else if (!previewRatesMatch(t.getSampleRate(), wave.info.rate))
                 message = "Preview needs the project sample rate to match this recording.";
             else
                 message = "Playback didn't start";
-        } else {
-            playRecoveryStage = 1;
-            playRecoveryAt = Time::getMillisecondCounterHiRes();
-            if (message == "Playback didn't start" || message == "Nothing recorded to play yet")
-                message.clear();
+        } else if (message == "Playback didn't start" || message == "Nothing recorded to play yet") {
+            message.clear();
         }
         update();
         repaint();
     }
-    void recoverPlayback() {
-        if (playRecoveryStage <= 0)
-            return;
-        if (t.recordingEngaged()) {
-            cancelPlayRecovery();
-            return;
-        }
-        const double now = Time::getMillisecondCounterHiRes();
-        if (now - playRecoveryAt < 250.0)
-            return;
-        const bool alive = t.preview.playing.load() && !t.preview.readFailed.load();
-        if (alive || playRecoveryStage >= 3) {
-            if (!alive && message.isEmpty())
-                message = "Playback didn't start";
-            cancelPlayRecovery();
-            return;
-        }
-        ++playRecoveryStage;
-        playRecoveryAt = now;
-        measureTape();
-        audition(0);
-    }
     void cueTape(Frame target) {
-        cancelPlayRecovery();
         std::lock_guard lock(t.controls);
         const Frame frames = wave.info.frames;
         if (frames <= 0)
@@ -2471,8 +2480,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
     bool openManagementAfterSave = false;
     bool refreshing = false;
     int heldMarkerKey = 0;
-    int playRecoveryStage = 0;
-    double playRecoveryAt = 0;
     size_t page = 0;
     uint64_t seenMarkerRevision = 0;
     uintmax_t overviewMarkerBytes = 0;
@@ -2837,7 +2844,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         const auto st = t.recorder.status();
         const bool active = t.recorder.busy();
         const bool engaged = t.recordingEngaged();
-        recoverPlayback();
         const auto presentation = recordingPresentation(t.settings.follow, engaged, st);
         const auto *playbackStatus = t.preview.playing
             ? (t.preview.paused ? "Playback · Paused" : "Playback · Playing")
@@ -2960,10 +2966,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
         detail.setText(status, dontSendNotification);
         for (auto *button : {&first, &back, &forward, &last})
             button->setEnabled(canMove);
-        play.setEnabled(showPlayback);
-        pause.setEnabled(t.preview.playing && !t.recordingEngaged());
+        // Keep Play clickable whenever playback controls are shown. Rate checks run on click.
+        play.setEnabled(showPlayback && hasTape);
+        pause.setEnabled(t.preview.playing.load() && !t.preview.paused.load() && !t.recordingEngaged());
         loop.setEnabled(!t.recordingEngaged());
-        stop.setEnabled(t.preview.playing || t.preview.position >= 0);
+        stop.setEnabled(t.preview.playing.load() || t.preview.position.load() >= 0);
         if (wave.surface.isVisible() && (t.range.first != selectionAtStart.first ||
                                          t.range.end != selectionAtStart.end || t.pin != preparedPin))
             invalidate();
@@ -2974,19 +2981,29 @@ class Editor final : public AudioProcessorEditor, private Timer {
             resized();
         }
         const bool entitled = videoFeatureOn();
-        videoButton.setVisible(controlsVisible && entitled);
-        videoStatus.setVisible(controlsVisible && entitled);
+        const bool showVideoChrome = controlsVisible && entitled;
+        if (videoButton.isVisible() != showVideoChrome)
+            videoButton.setVisible(showVideoChrome);
+        if (videoStatus.isVisible() != showVideoChrome)
+            videoStatus.setVisible(showVideoChrome);
         bool showPicture = false;
-        if (controlsVisible && entitled) {
-            videoStatus.setText(String(t.videoCapture.statusText()), dontSendNotification);
-            showPicture = t.videoSetup.enabled || t.videoCapture.hasPackage(t.selected) ||
-                          t.videoCapture.status() == VideoCaptureStatus::Recording;
+        if (showVideoChrome) {
+            const auto status = String(t.videoCapture.statusText());
+            if (status != lastVideoStatusText) {
+                lastVideoStatusText = status;
+                videoStatus.setText(status, dontSendNotification);
+            }
+            const auto captureStatus = t.videoCapture.status();
+            showPicture = captureStatus == VideoCaptureStatus::Recording ||
+                          captureStatus == VideoCaptureStatus::Finalizing ||
+                          tapeHasVideoPackage(t.selected);
         }
         if (videoPicture.isVisible() != showPicture) {
             videoPicture.setVisible(showPicture);
             resized();
+        } else if (showPicture) {
+            refreshVideoPicture();
         }
-        refreshVideoPicture();
     }
 
   public:
@@ -3012,36 +3029,45 @@ class Editor final : public AudioProcessorEditor, private Timer {
             update();
         };
         videoButton.onClick = [this] { openVideoPanel(); };
-        videoPanel.onClose = [this] { videoPanel.setVisible(false); };
+        videoPanel.onClose = [this] {
+            t.videoCapture.cancelSelectCaptureArea();
+            videoPanel.selectArea.setEnabled(true);
+            videoPanel.setVisible(false);
+        };
         videoPanel.onApply = [this](VideoSetup setup) {
             applyVideoSetup(setup);
             syncSettingsVideoControls();
+            videoPanel.setVisible(false);
             update();
         };
         videoPanel.onSelectArea = [this] {
             t.videoCapture.setSetup(t.videoSetup);
-            if (t.videoCapture.selectCaptureArea()) {
-                std::lock_guard lock(t.controls);
-                t.videoSetup = t.videoCapture.setup();
-                t.captureDisplay = t.videoSetup.displayId;
-            }
-        };
-        t.videoCapture.setStatusListener([safe = Component::SafePointer<Editor>(this)] {
-            MessageManager::callAsync([safe] {
-                if (safe)
-                    safe->update();
+            videoPanel.selectArea.setEnabled(false);
+            t.videoCapture.beginSelectCaptureArea([safe = Component::SafePointer<Editor>(this)](bool accepted) {
+                MessageManager::callAsync([safe, accepted] {
+                    if (!safe)
+                        return;
+                    safe->videoPanel.selectArea.setEnabled(true);
+                    if (accepted) {
+                        std::lock_guard lock(safe->t.controls);
+                        safe->t.videoSetup = safe->t.videoCapture.setup();
+                        safe->t.captureDisplay = safe->t.videoSetup.displayId;
+                    }
+                });
             });
-        });
+        };
         title.setText(sketch::brand::productName, dontSendNotification);
         mark.setColour(TextButton::buttonColourId, amber);
         mark.setColour(TextButton::textColourOffId, background);
         record.onClick = [this] {
             t.toggleRecording();
+            invalidateVideoPackageCache();
             message.clear();
             update();
         };
         newRecording.onClick = [this] {
             t.newRecording();
+            invalidateVideoPackageCache();
             message.clear();
             update();
         };
@@ -3293,8 +3319,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         play.onClick = [this] {
             if (t.preview.playing.load() && t.preview.paused.load() && !t.preview.readFailed.load()) {
                 t.preview.paused = false;
-                playRecoveryStage = 1;
-                playRecoveryAt = Time::getMillisecondCounterHiRes();
                 update();
                 repaint();
                 return;
@@ -3302,14 +3326,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
             startPlayheadPlayback(false);
         };
         pause.onClick = [this] {
-            cancelPlayRecovery();
             if (t.preview.playing)
                 t.preview.paused = !t.preview.paused;
             update();
             repaint();
         };
         stop.onClick = [this] {
-            cancelPlayRecovery();
             std::lock_guard lock(t.controls);
             const auto head = t.playhead();
             t.preview.stop();
@@ -3418,11 +3440,19 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoSource.onChange = [this] { syncSettingsVideoControls(); };
         videoSelectArea.onClick = [this] {
             t.videoCapture.setSetup(t.videoSetup);
-            if (t.videoCapture.selectCaptureArea()) {
-                std::lock_guard lock(t.controls);
-                t.videoSetup = t.videoCapture.setup();
-                t.captureDisplay = t.videoSetup.displayId;
-            }
+            videoSelectArea.setEnabled(false);
+            t.videoCapture.beginSelectCaptureArea([safe = Component::SafePointer<Editor>(this)](bool accepted) {
+                MessageManager::callAsync([safe, accepted] {
+                    if (!safe)
+                        return;
+                    safe->videoSelectArea.setEnabled(true);
+                    if (accepted) {
+                        std::lock_guard lock(safe->t.controls);
+                        safe->t.videoSetup = safe->t.videoCapture.setup();
+                        safe->t.captureDisplay = safe->t.videoSetup.displayId;
+                    }
+                });
+            });
         };
         videoApplySettings.onClick = [this] {
             VideoSetup setup = t.videoSetup;

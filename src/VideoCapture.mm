@@ -67,16 +67,25 @@ NSDictionary *h264Settings(int width, int height, double fps) {
 @property(nonatomic) BOOL finished;
 @property(nonatomic) BOOL accepted;
 @property(nonatomic) NSRect normalized;
-- (void)showOnDisplay:(CGDirectDisplayID)display initial:(NSRect)normalized;
+@property(nonatomic, copy) void (^completion)(BOOL accepted, NSRect normalized);
+- (void)showOnDisplay:(CGDirectDisplayID)display
+              initial:(NSRect)normalized
+           completion:(void (^)(BOOL accepted, NSRect normalized))completion;
+- (void)dismissWithoutSaving;
 - (void)storeNormalized;
+- (void)finish;
 @end
 
 @implementation SketchRegionPicker
-- (void)showOnDisplay:(CGDirectDisplayID)display initial:(NSRect)normalized {
+- (void)showOnDisplay:(CGDirectDisplayID)display
+              initial:(NSRect)normalized
+           completion:(void (^)(BOOL accepted, NSRect normalized))completion {
+    [self dismissWithoutSaving];
     self.displayId = display;
     self.finished = NO;
     self.accepted = NO;
     self.normalized = normalized;
+    self.completion = completion;
     NSScreen *screen = nil;
     for (NSScreen *candidate in NSScreen.screens) {
         NSNumber *number = candidate.deviceDescription[@"NSScreenNumber"];
@@ -118,27 +127,44 @@ NSDictionary *h264Settings(int width, int height, double fps) {
     panel.contentView = content;
     self.panel = panel;
     [panel makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)accept:(id)sender {
     (void)sender;
     [self storeNormalized];
     self.accepted = YES;
-    self.finished = YES;
-    [self.panel orderOut:nil];
+    [self finish];
 }
 - (void)cancel:(id)sender {
     (void)sender;
     self.accepted = NO;
-    self.finished = YES;
-    [self.panel orderOut:nil];
+    [self finish];
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     if (!self.finished) {
         self.accepted = NO;
-        self.finished = YES;
+        [self finish];
     }
+}
+- (void)dismissWithoutSaving {
+    if (self.finished && self.panel == nil) {
+        self.completion = nil;
+        return;
+    }
+    self.accepted = NO;
+    [self finish];
+}
+- (void)finish {
+    if (self.finished)
+        return;
+    self.finished = YES;
+    void (^done)(BOOL, NSRect) = self.completion;
+    self.completion = nil;
+    [self.panel orderOut:nil];
+    self.panel.delegate = nil;
+    self.panel = nil;
+    if (done)
+        done(self.accepted, self.normalized);
 }
 - (void)storeNormalized {
     NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
@@ -362,6 +388,7 @@ struct VideoCapture::Impl {
     SketchSampleWriter *cameraWriter = nil;
     SCStream *screenStream API_AVAILABLE(macos(12.3)) = nil;
     AVCaptureSession *cameraSession = nil;
+    SketchRegionPicker *regionPicker = nil;
     Path tape;
     std::string recordingId;
     double sampleRate = 0;
@@ -370,7 +397,12 @@ struct VideoCapture::Impl {
 };
 
 VideoCapture::VideoCapture() : impl(std::make_unique<Impl>()) {}
-VideoCapture::~VideoCapture() { stop(); }
+VideoCapture::~VideoCapture() {
+    if (impl->regionPicker)
+        [impl->regionPicker dismissWithoutSaving];
+    impl->regionPicker = nil;
+    stop();
+}
 
 void VideoCapture::setSetup(VideoSetup value) {
     std::lock_guard lock(mutex);
@@ -409,59 +441,58 @@ std::string VideoCapture::attention() const {
 
 void VideoCapture::setStatus(VideoCaptureStatus status, std::string message) {
     status_.store(status);
-    {
-        std::lock_guard lock(mutex);
-        attentionMessage = std::move(message);
-    }
-    notify();
-}
-
-void VideoCapture::notify() {
-    std::function<void()> copy;
-    {
-        std::lock_guard lock(mutex);
-        copy = listener;
-    }
-    if (copy)
-        copy();
-}
-
-void VideoCapture::setStatusListener(std::function<void()> fn) {
     std::lock_guard lock(mutex);
-    listener = std::move(fn);
+    attentionMessage = std::move(message);
 }
 
-bool VideoCapture::selectCaptureArea() {
-    __block bool accepted = false;
-    auto current = setup();
-    __block NSRect normalized = NSMakeRect(current.regionX, current.regionY, current.regionW, current.regionH);
-    auto run = ^{
-      @autoreleasepool {
-          CGDirectDisplayID display = current.displayId ? CGDirectDisplayID(current.displayId) : CGMainDisplayID();
-          SketchRegionPicker *picker = [SketchRegionPicker new];
-          [picker showOnDisplay:display initial:normalized];
-          while (!picker.finished)
-              [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-          accepted = picker.accepted;
-          if (accepted)
-              normalized = picker.normalized;
+void VideoCapture::cancelSelectCaptureArea() {
+    auto dismiss = ^{
+      if (impl->regionPicker) {
+          [impl->regionPicker dismissWithoutSaving];
+          impl->regionPicker = nil;
       }
     };
     if ([NSThread isMainThread])
-        run();
+        dismiss();
     else
-        dispatch_sync(dispatch_get_main_queue(), run);
-    if (!accepted)
-        return false;
-    std::lock_guard lock(mutex);
-    setup_.regionX = normalized.origin.x;
-    setup_.regionY = normalized.origin.y;
-    setup_.regionW = std::max(0.05, normalized.size.width);
-    setup_.regionH = std::max(0.05, normalized.size.height);
-    if (!setup_.displayId)
-        setup_.displayId = int64_t(CGMainDisplayID());
-    return true;
+        dispatch_async(dispatch_get_main_queue(), dismiss);
+}
+
+void VideoCapture::beginSelectCaptureArea(std::function<void(bool accepted)> completion) {
+    auto current = setup();
+    auto finish = [this, completion = std::move(completion)](bool accepted) {
+        if (completion)
+            completion(accepted);
+    };
+    auto present = ^{
+      @autoreleasepool {
+          if (impl->regionPicker)
+              [impl->regionPicker dismissWithoutSaving];
+          CGDirectDisplayID display = current.displayId ? CGDirectDisplayID(current.displayId) : CGMainDisplayID();
+          NSRect normalized = NSMakeRect(current.regionX, current.regionY, current.regionW, current.regionH);
+          SketchRegionPicker *picker = [SketchRegionPicker new];
+          impl->regionPicker = picker;
+          [picker showOnDisplay:display
+                        initial:normalized
+                     completion:^(BOOL accepted, NSRect rect) {
+                       impl->regionPicker = nil;
+                       if (accepted) {
+                           std::lock_guard lock(mutex);
+                           setup_.regionX = rect.origin.x;
+                           setup_.regionY = rect.origin.y;
+                           setup_.regionW = std::max(0.05, rect.size.width);
+                           setup_.regionH = std::max(0.05, rect.size.height);
+                           if (!setup_.displayId)
+                               setup_.displayId = int64_t(CGMainDisplayID());
+                       }
+                       finish(accepted);
+                     }];
+      }
+    };
+    if ([NSThread isMainThread])
+        present();
+    else
+        dispatch_async(dispatch_get_main_queue(), present);
 }
 
 std::vector<CameraInfo> VideoCapture::cameras() const {
@@ -543,8 +574,7 @@ bool VideoCapture::start(const Path &tape, const std::string &recordingId, doubl
             PreviewFrame frame;
             frame.jpeg.assign((const uint8_t *)jpeg.bytes, (const uint8_t *)jpeg.bytes + jpeg.length);
             std::lock_guard lock(impl->previewMutex);
-            impl->live = frame;
-            notify();
+            impl->live = std::move(frame);
           };
 
           if (setupUsesScreen(setup)) {

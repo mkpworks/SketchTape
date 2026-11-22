@@ -55,8 +55,9 @@ class VideoCapture {
     std::string statusText() const;
     std::string attention() const;
 
-    /// Opens the region overlay on the selected display. Returns false if cancelled or unavailable.
-    bool selectCaptureArea();
+    /// Opens the region overlay without blocking the UI thread. Completion runs on the main queue.
+    void beginSelectCaptureArea(std::function<void(bool accepted)> completion);
+    void cancelSelectCaptureArea();
 
     std::vector<CameraInfo> cameras() const;
     bool requestPermissions(bool screen, bool camera);
@@ -71,8 +72,6 @@ class VideoCapture {
     bool loadPreview(const Path &tape, Frame sample, PreviewFrame &out) const;
     PreviewFrame livePreview() const;
 
-    void setStatusListener(std::function<void()>);
-
   private:
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -80,9 +79,7 @@ class VideoCapture {
     VideoSetup setup_;
     std::atomic<VideoCaptureStatus> status_{VideoCaptureStatus::Off};
     std::string attentionMessage;
-    std::function<void()> listener;
     void setStatus(VideoCaptureStatus, std::string message = {});
-    void notify();
 };
 
 inline const char *videoSourceLabel(VideoSourceKind kind) {

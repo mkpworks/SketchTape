@@ -16,6 +16,12 @@ uint64_t nanos(uint64_t ticks) {
 }
 }
 uint64_t hostNanos() { return nanos(mach_absolute_time()); }
+uint64_t wallClockNs() {
+    timespec wall{};
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0)
+        return 0;
+    return uint64_t(wall.tv_sec) * 1000000000ull + uint64_t(wall.tv_nsec);
+}
 std::string bootIdentifier() {
     // Some hosting sandboxes deny kern.bootsessionuuid. Continuous Mach time includes sleep.
     timespec wall{};

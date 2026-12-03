@@ -1,5 +1,6 @@
 #pragma once
 #include "Recorder.h"
+#include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@ struct ClockPoint {
     bool hostClock = false;
     bool discontinuity = false;
     double priorEnd = 0;
+    double wallSeconds = NAN; // Unix time when this anchor was captured. NAN on older tapes.
 };
 
 struct ClockSpan {
@@ -27,6 +29,9 @@ std::vector<ClockPoint> readClockMap(const Path &);
 std::vector<ClockSpan> clockSpans(const std::vector<ClockPoint> &, double rate, Frame endFrame);
 std::optional<Frame> sampleAtHost(const std::vector<ClockSpan> &, double hostSeconds);
 std::optional<double> hostAtSample(const std::vector<ClockSpan> &, Frame sample);
+// Time of day, in Unix seconds, for a tape frame. Uses stored wall anchors, then createdUTC plus host time.
+std::optional<double> wallAtSample(const std::vector<ClockPoint> &, double rate, Frame sample);
+std::optional<double> wallTimeAt(const Path &tape, Frame sample, double rate, const std::string &createdUTC);
 
 /// Linear map from a video source presentation time into host-clock seconds.
 /// t = a * sourcePTS + b, measured from first/last anchors.

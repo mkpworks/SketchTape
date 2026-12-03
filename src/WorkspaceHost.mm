@@ -229,7 +229,8 @@ void sketch_catalog_path_free(char *s) { free(s); }
         @"saveVideoKeyframe", @"searchLibrary", @"listImages", @"getImage", @"updateImageMetadata", @"linkImage",
         @"unlinkImage", @"deleteImage", @"imageStorageStatistics", @"listMusicPlaylists", @"exportCollectionToMusic",
         @"createJob", @"getJobs", @"cancelJob", @"executeJob", @"refresh", @"rebuild", @"listRecordings",
-        @"getRecording", @"getWaveform", @"updateRecordingMetadata", @"getMarkers", @"listProjects", @"saveProject",
+        @"getRecording", @"getWaveform", @"updateRecordingMetadata", @"getMarkers", @"placeMarker", @"stepMarker",
+        @"listProjects", @"saveProject",
         @"listCollections", @"saveCollection", @"deleteCollection", @"getStorageStatistics", @"archiveLossless",
         @"exportAAC", @"play", @"revealInFinder", @"exportWave", @"enrollRecording", @"context", @"getImageCanvas",
         @"saveImageCanvas"
@@ -265,7 +266,8 @@ void sketch_catalog_path_free(char *s) { free(s); }
     NSMutableDictionary *nativeArgs = [arguments mutableCopy] ?: [NSMutableDictionary dictionary];
     if ([operation isEqual:@"saveRecordingFields"] || [operation isEqual:@"loadEditor"] ||
         [operation isEqual:@"getRecording"] || [operation isEqual:@"getMarkers"] ||
-        [operation isEqual:@"getWaveform"] || [operation isEqual:@"updateRecordingMetadata"]) {
+        [operation isEqual:@"getWaveform"] || [operation isEqual:@"updateRecordingMetadata"] ||
+        [operation isEqual:@"placeMarker"] || [operation isEqual:@"stepMarker"]) {
         if (!nativeArgs[@"id"] && _recordingId.length) nativeArgs[@"id"] = _recordingId;
     }
     NSString *op = nativeOperation;

@@ -68,6 +68,17 @@ int main() {
         renameMarker(folder, 1, "New Name");
         require(stepMarkerHistory(folder, false), "legacy edit undo");
         require(std::filesystem::file_size(folder / "flags.idx") == 2 * sizeof(Frame), "legacy index preserved");
+        require(createMarker(folder, 50, inspect(folder).frames, "Cue", startMarkerKind) == 50,
+                "named marker");
+        auto cues = namedMarkers(folder, 0, SIZE_MAX);
+        auto cue = std::find_if(cues.begin(), cues.end(), [](const auto &marker) { return marker.frame == 50; });
+        require(cue != cues.end() && cue->name == "Cue" && !isStartMarker(*cue),
+                "new markers are ordinary marks even when a start kind is requested");
+        const auto hideRoot = folder / "start-hide";
+        std::filesystem::create_directories(hideRoot);
+        std::ofstream(hideRoot / "edits-v1.json")
+            << R"({"version":1,"next":4503599627370498,"items":{"4503599627370497":{"uuid":"legacy-start","session":"x","name":"Start recording","kind":"start","colour":"Blue","frame":75,"created":"2020-01-01T00:00:00Z","state":0,"action":"start_recording"}},"ideas":{},"undo":[],"redo":[]})";
+        require(namedMarkers(hideRoot, 0, SIZE_MAX).empty(), "legacy start-recording markers are hidden");
         std::cout << "Exact markers, persistent history, Idea links, and legacy marker overlay passed\n";
     } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }

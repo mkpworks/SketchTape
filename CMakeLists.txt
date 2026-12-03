@@ -34,8 +34,9 @@ else()
     COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:Tape_AU>"
     VERBATIM)
 endif()
-target_sources(Tape PRIVATE src/Plugin.cpp src/Editor.cpp src/License.cpp src/Updates.cpp src/VideoCapture.mm)
-set_source_files_properties(src/VideoCapture.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_sources(Tape PRIVATE src/Plugin.cpp src/Editor.cpp src/License.cpp src/Updates.cpp src/VideoCapture.mm
+  src/HostProject.mm)
+set_source_files_properties(src/VideoCapture.mm src/HostProject.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_definitions(Tape PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
   $<$<BOOL:${SKETCHTAPE_DEVELOPMENT}>:SKETCHTAPE_DEVELOPMENT=1>)
 target_link_libraries(Tape PRIVATE juce::juce_audio_processors juce::juce_audio_devices juce::juce_gui_extra

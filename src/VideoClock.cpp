@@ -1,7 +1,11 @@
 #include "VideoClock.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <ctime>
 #include <fstream>
+#include <limits>
+#include <mutex>
 #include <sstream>
 
 namespace sketch {
@@ -125,6 +129,9 @@ std::vector<ClockPoint> readClockMap(const Path &path) {
         p.hostClock = host != 0;
         p.discontinuity = discontinuity != 0;
         p.priorEnd = double(prior) / 1e9;
+        unsigned long long wall = 0;
+        if ((row >> wall) && wall > 0)
+            p.wallSeconds = double(wall) / 1e9;
         points.push_back(p);
     }
     return points;
@@ -166,6 +173,90 @@ std::optional<Frame> sampleAtHost(const std::vector<ClockSpan> &spans, double ho
             return span.frameAt(span.end);
     }
     return std::nullopt;
+}
+
+std::optional<double> wallAtSample(const std::vector<ClockPoint> &points, double rate, Frame sample) {
+    if (!(rate > 0) || sample < 0)
+        return std::nullopt;
+    const ClockPoint *anchor = nullptr;
+    for (const auto &point : points) {
+        if (point.frame > sample)
+            break;
+        if (std::isfinite(point.wallSeconds))
+            anchor = &point;
+    }
+    if (!anchor)
+        return std::nullopt;
+    return anchor->wallSeconds + double(sample - anchor->frame) / rate;
+}
+
+namespace {
+std::optional<double> unixFromUTC(const std::string &created) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (std::sscanf(created.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) != 6)
+        return std::nullopt;
+    std::tm parts{};
+    parts.tm_year = year - 1900;
+    parts.tm_mon = month - 1;
+    parts.tm_mday = day;
+    parts.tm_hour = hour;
+    parts.tm_min = minute;
+    parts.tm_sec = second;
+    const auto seconds = timegm(&parts);
+    if (seconds < 0)
+        return std::nullopt;
+    return double(seconds);
+}
+
+struct WallCache {
+    std::mutex mutex;
+    Path path;
+    uintmax_t bytes = std::numeric_limits<uintmax_t>::max();
+    std::filesystem::file_time_type stamp{};
+    std::string created;
+    std::vector<ClockPoint> points;
+    double createdUnix = NAN;
+};
+WallCache wallCache;
+} // namespace
+
+std::optional<double> wallTimeAt(const Path &tape, Frame sample, double rate, const std::string &createdUTC) {
+    if (tape.empty() || !(rate > 0) || sample < 0)
+        return std::nullopt;
+    std::lock_guard lock(wallCache.mutex);
+    std::error_code sizeError, stampError;
+    const auto bytes = std::filesystem::file_size(tape / "clock.map", sizeError);
+    const auto written = std::filesystem::last_write_time(tape / "clock.map", stampError);
+    const auto size = sizeError ? uintmax_t{0} : bytes;
+    const auto stamp = stampError ? std::filesystem::file_time_type{} : written;
+    if (wallCache.path != tape || wallCache.bytes != size || wallCache.stamp != stamp || wallCache.created != createdUTC) {
+        wallCache.path = tape;
+        wallCache.bytes = size;
+        wallCache.stamp = stamp;
+        wallCache.created = createdUTC;
+        wallCache.points = size ? readClockMap(tape) : std::vector<ClockPoint>{};
+        wallCache.createdUnix = unixFromUTC(createdUTC).value_or(NAN);
+    }
+    if (auto wall = wallAtSample(wallCache.points, rate, sample))
+        return wall;
+    for (const auto &point : wallCache.points)
+        if (std::isfinite(point.wallSeconds))
+            return std::nullopt;
+    if (!std::isfinite(wallCache.createdUnix))
+        return std::nullopt;
+    const ClockPoint *first = nullptr;
+    for (const auto &point : wallCache.points)
+        if (point.hostSeconds > 0) {
+            first = &point;
+            break;
+        }
+    if (!first)
+        return std::nullopt;
+    auto spans = clockSpans(wallCache.points, rate, sample + 1);
+    auto host = hostAtSample(spans, sample);
+    if (!host)
+        return std::nullopt;
+    return wallCache.createdUnix + (*host - first->hostSeconds);
 }
 
 std::optional<double> hostAtSample(const std::vector<ClockSpan> &spans, Frame sample) {

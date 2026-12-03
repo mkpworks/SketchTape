@@ -32,8 +32,19 @@ function associationLabel(link) {
 function notice(text, error = false) {
   const el = $('notice');
   if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  if (!error) {
+    el.hidden = true;
+    toast(text);
+    return;
+  }
+  el.hidden = false;
   el.textContent = text;
-  el.classList.toggle('error', !!error);
+  el.classList.add('error');
 }
 function toast(text, undo) {
   const el = $('toast');
@@ -114,17 +125,35 @@ let dirty = false;
 let saveTimer;
 let saveChain = Promise.resolve();
 let previewPlayer = null;
+let previewId = '';
+let explorerQuery = '';
+let explorerSort = 'date';
+let idMiss = false;
+let editingProject = null;
 
 async function registries() {
   projects = (await api('listProjects')).projects;
   const c = await api('listCollections');
   collections = c.collections;
   collectionRevision = c.revision;
-  $('projects').replaceChildren(...projects.map((p) => button(p.name || 'Untitled Project', async () => {
-    await flush();
-    projectId = p.id; collection = null; favorites = false; recentMode = false; offset = 0;
-    await list();
-  })));
+  $('projects').replaceChildren(...projects.map((p) => {
+    const row = document.createElement('div');
+    row.className = 'project-row';
+    const open = button(p.name || 'Untitled Project', async () => {
+      await flush();
+      projectId = p.id; collection = null; favorites = false; recentMode = false; offset = 0;
+      showPage('library');
+      await list();
+    });
+    open.className = 'side-btn';
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.textContent = 'Edit';
+    edit.setAttribute('aria-label', `Edit project ${p.name || 'Untitled Project'}`);
+    edit.onclick = () => openProjectEditor(p);
+    row.append(open, edit);
+    return row;
+  }));
   $('collections').replaceChildren(...collections.map((c) => button(c.title, async () => {
     await flush();
     collection = c; projectId = ''; favorites = false; recentMode = false; offset = 0;
@@ -268,7 +297,75 @@ function updateBulk() {
   $('bulkCount').textContent = `${count} selected`;
 }
 
+function recordingItems() {
+  return rows.map((row) => ({ ...row, kind: 'recording' }));
+}
+
+function renderRecordings() {
+  const body = document.querySelector('#recordingList tbody');
+  if (!body) return;
+  const titles = new Map();
+  for (const row of rows) {
+    const title = humanTitle(row, 'recording');
+    titles.set(title, (titles.get(title) || 0) + 1);
+  }
+  body.replaceChildren(...rows.map((row, index) => {
+    const tr = document.createElement('tr');
+    tr.tabIndex = 0;
+    tr.dataset.id = row.id;
+    tr.dataset.index = String(index);
+    const selectedRow = row.id === previewId;
+    tr.setAttribute('aria-selected', selectedRow ? 'true' : 'false');
+    if (selected.has(`recording:${row.id}`)) tr.classList.add('bulk');
+    const title = humanTitle(row, 'recording');
+    const name = document.createElement('td');
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    name.append(strong);
+    if ((titles.get(title) || 0) > 1 && row.createdUTC) {
+      const when = document.createElement('span');
+      when.className = 'subdued';
+      when.textContent = new Date(row.createdUTC).toLocaleString();
+      name.append(when);
+    }
+    const project = document.createElement('td');
+    project.textContent = row.projectName || '—';
+    const length = document.createElement('td');
+    length.textContent = row.missing ? 'Unavailable' : (row.duration > 0 ? duration(row.duration) : '—');
+    const recorded = document.createElement('td');
+    recorded.textContent = row.createdUTC ? new Date(row.createdUTC).toLocaleString() : '—';
+    tr.append(name, project, length, recorded);
+    return tr;
+  }));
+  const pager = $('recordingPager');
+  if (pager) pager.hidden = offset === 0 && rows.length < 200;
+  if ($('page')) $('page').textContent = `Page ${1 + offset / 200}`;
+  if ($('previous')) $('previous').disabled = offset === 0;
+  if ($('next')) $('next').disabled = rows.length < 200;
+  if ($('recordingEmpty')) $('recordingEmpty').hidden = rows.length > 0 || idMiss;
+  if ($('recordingMiss')) $('recordingMiss').hidden = !idMiss;
+  updateBulk();
+}
+
+function selectRecording(item) {
+  if (!item?.id) return;
+  previewId = item.id;
+  selected.clear();
+  focusIndex = Math.max(0, rows.findIndex((row) => row.id === item.id));
+  savedSelection = [`recording:${item.id}`];
+  renderRecordings();
+  const neighbors = [rows[focusIndex - 1]?.id, rows[focusIndex + 1]?.id].filter(Boolean);
+  const player = window.sketchPlayer;
+  if (!player) return;
+  player.useLibraryAdapter?.();
+  player.load(item.id, neighbors).catch((error) => player.showError?.(String(error)));
+}
+
 function selectOnly(item) {
+  if (item?.kind === 'recording' || (item && !item.kind && item.duration != null)) {
+    selectRecording(item);
+    return;
+  }
   selected.clear();
   selected.add(itemKey(item));
   const items = visibleItems();
@@ -280,7 +377,8 @@ function toggleSelect(item) {
   const key = itemKey(item);
   if (selected.has(key)) selected.delete(key);
   else selected.add(key);
-  renderGrid();
+  if (currentPage === 'images') renderGrid();
+  else renderRecordings();
 }
 
 async function openItem(item) {
@@ -296,27 +394,23 @@ async function openItem(item) {
   }
 }
 
-async function previewItem(item) {
-  if (item.kind !== 'recording') return;
-  try {
-    await api('play', { id: item.id });
-    playingId = item.id;
-    notice(`Previewing ${humanTitle(item, 'recording')}`);
-  } catch (e) {
-    notice(String(e), true);
-  }
+function previewItem(item) {
+  if (!item || item.kind === 'image') return;
+  selectRecording(item);
+  window.sketchPlayer?.toggle();
 }
 
 async function list() {
   const gen = ++listGeneration;
   updateScope();
   let recordings = [];
-  if (typeFilter !== 'images' && !recentMode) {
+  const query = explorerQuery;
+  if (currentPage !== 'images' && typeFilter !== 'images') {
     const result = await api('listRecordings', {
-      query: '',
-      projectId,
-      favorites,
-      sort: $('sort').value,
+      query,
+      projectId: window.recordingIdFromQuery?.(query) ? '' : projectId,
+      favorites: window.recordingIdFromQuery?.(query) ? false : favorites,
+      sort: $('sort')?.value || explorerSort,
       limit: 200,
       offset,
     });
@@ -328,11 +422,20 @@ async function list() {
         catch { return { id, title: 'Missing recording', missing: true, duration: 0, bytes: 0 }; }
       }));
       if (gen !== listGeneration) return;
+      if (query) {
+        const id = window.recordingIdFromQuery?.(query) || '';
+        const text = query.toLowerCase();
+        recordings = recordings.filter((row) => id
+          ? String(row.id || '').toLowerCase() === id
+          : `${humanTitle(row, 'recording')} ${row.projectName || ''} ${(row.tags || []).join(' ')}`.toLowerCase().includes(text));
+      }
     }
   }
   rows = recordings;
+  idMiss = !!(window.recordingIdFromQuery?.(query) && !rows.length && !collection);
+  window.__libraryTags = [...new Set(rows.flatMap((row) => row.tags || []))];
   let images = [];
-  if (typeFilter !== 'recordings') {
+  if (currentPage === 'images' || typeFilter === 'images') {
     const args = { query: '', offset: typeFilter === 'images' ? offset : 0 };
     if (recentMode) args.target = { type: 'library', id: 'recent', recordingId: '' };
     else if (projectId) args.target = { type: 'project', id: projectId, recordingId: '' };
@@ -342,9 +445,12 @@ async function list() {
     if (favorites) images = images.filter((img) => (img.tags || []).map((t) => t.toLowerCase()).includes('favorite'));
   }
   imageRows = images;
-  $('collectionDetails').hidden = !collection;
+  if ($('collectionDetails')) $('collectionDetails').hidden = !collection;
   if (collection) renderMembers();
-  renderGrid();
+  if (currentPage === 'images') renderGrid();
+  else renderRecordings();
+  const current = rows.find((row) => row.id === previewId);
+  if (current && window.sketchPlayer) window.sketchPlayer.applyRecording?.(current);
 }
 
 function renderMembers() {
@@ -387,21 +493,27 @@ async function flush() {
 }
 
 function showPage(name) {
+  if (currentPage === 'library' && name !== 'library') {
+    libraryScroll = $('recordingScroll')?.scrollTop || 0;
+    explorerQuery = $('librarySearch')?.value || explorerQuery;
+    explorerSort = $('sort')?.value || explorerSort;
+  }
   currentPage = name;
   $('libraryPage').hidden = name !== 'library';
-  $('searchPage').hidden = name !== 'search';
+  if ($('imagesPage')) $('imagesPage').hidden = name !== 'images';
+  if ($('projectPage')) $('projectPage').hidden = name !== 'project';
   $('settingsPage').hidden = name !== 'settings';
-  for (const [id, page] of [['navLibrary', 'library'], ['navSearch', 'search'], ['navSettings', 'settings']]) {
+  for (const [id, page] of [['navLibrary', 'library'], ['navImages', 'images'], ['navSettings', 'settings']]) {
     const el = $(id);
+    if (!el) continue;
     const on = page === name;
     el.classList.toggle('active', on);
     if (on) el.setAttribute('aria-current', 'page');
     else el.removeAttribute('aria-current');
   }
-  if (name === 'search') {
-    $('search').value = searchQuery;
-    $('search').focus();
-    if (searchQuery) runSearch();
+  if (name === 'library') {
+    if ($('librarySearch')) $('librarySearch').value = explorerQuery;
+    if ($('sort')) $('sort').value = explorerSort;
   }
   if (name === 'settings') refreshSettings();
 }
@@ -456,9 +568,8 @@ async function pollLibraryChanges() {
   try {
     const result = await api('changesSince', { after: changeSequence, limit: 200 });
     if (typeof result.sequence === 'number') changeSequence = result.sequence;
-    if ((result.events || []).length) {
+    if ((result.events || []).length && currentPage !== 'project') {
       await list();
-      if (currentPage === 'search' && searchQuery) await runSearch();
     }
   } catch (_) {
     /* agent optional */
@@ -532,10 +643,14 @@ async function jobs() {
 window.restoreLibraryView = async () => {
   $('editorPage').hidden = true;
   $('workspaceShell').hidden = false;
-  showPage(currentPage === 'search' ? 'search' : 'library');
-  selected = new Set(savedSelection);
+  mountLibraryPlayer();
+  showPage('library');
+  if (savedSelection.length) {
+    const key = savedSelection[0];
+    if (key.startsWith('recording:')) previewId = key.slice(10);
+  }
   await list();
-  $('libraryBrowser').scrollTop = libraryScroll;
+  if ($('recordingScroll')) $('recordingScroll').scrollTop = libraryScroll;
 };
 
 window.reloadContext = async () => {
@@ -577,8 +692,41 @@ window.getLibraryImportTarget = () => {
 };
 window.refreshLibraryGrid = list;
 
-$('navLibrary').onclick = () => showPage('library');
-$('navSearch').onclick = () => showPage('search');
+function mountLibraryPlayer() {
+  const host = $('libraryPlayerHost');
+  if (!host || !window.sketchPlayer) return;
+  window.sketchPlayer.useLibraryAdapter();
+  window.sketchPlayer.attach(host, {
+    compact: true,
+    showIdentity: true,
+    onEdit(recording) {
+      if (recording?.id) openItem({ ...recording, kind: 'recording' });
+    },
+  });
+}
+
+async function openProjectEditor(project) {
+  editingProject = project;
+  $('projectHeading').textContent = project.name || 'Project';
+  $('projectName').value = project.name || '';
+  $('projectNotes').value = project.description || '';
+  $('projectSaveState').textContent = 'Saved';
+  showPage('project');
+  const result = await api('listImages', { target: { type: 'project', id: project.id, recordingId: '' } });
+  const host = $('projectImages');
+  host.replaceChildren(...(result.images || []).map((image) => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'library-card';
+    card.textContent = humanTitle(image, 'image');
+    card.onclick = () => window.openImageEditor?.(image.id, '');
+    return card;
+  }));
+  if (!host.childElementCount) host.textContent = 'No images for this project.';
+}
+
+$('navLibrary').onclick = () => { showPage('library'); list().catch(() => {}); };
+$('navImages').onclick = () => { recentMode = false; setTypeFilter('images'); showPage('images'); list().catch(() => {}); };
 $('navSettings').onclick = () => showPage('settings');
 try {
   applyTextSize(localStorage.getItem('sketchtape.textSize') || 100);
@@ -602,31 +750,22 @@ $('sidebarToggle').onclick = () => {
   const collapsed = page.classList.toggle('sidebar-collapsed');
   $('sidebarToggle').setAttribute('aria-expanded', collapsed ? 'false' : 'true');
 };
-$('filterAll').onclick = run(async () => { setTypeFilter('all'); recentMode = false; offset = 0; await list(); });
-$('filterRecordings').onclick = run(async () => { setTypeFilter('recordings'); recentMode = false; offset = 0; await list(); });
-$('filterImages').onclick = run(async () => { setTypeFilter('images'); recentMode = false; offset = 0; await list(); });
 $('filterRecent').onclick = run(async () => {
-  recentMode = true; favorites = false; projectId = ''; collection = null; setTypeFilter('images'); offset = 0; await list();
+  recentMode = false; favorites = false; projectId = ''; collection = null; offset = 0;
+  if ($('sort')) $('sort').value = 'date';
+  explorerSort = 'date';
+  showPage('library');
+  await list();
 });
 $('filterFavorites').onclick = run(async () => {
-  favorites = true; recentMode = false; projectId = ''; collection = null; offset = 0; await list();
+  favorites = true; recentMode = false; projectId = ''; collection = null; offset = 0;
+  showPage('library');
+  await list();
 });
-$('viewGrid').onclick = () => {
-  viewMode = 'grid';
-  $('viewGrid').classList.add('active'); $('viewList').classList.remove('active');
-  $('viewGrid').setAttribute('aria-pressed', 'true'); $('viewList').setAttribute('aria-pressed', 'false');
-  renderGrid();
-};
-$('viewList').onclick = () => {
-  viewMode = 'list';
-  $('viewList').classList.add('active'); $('viewGrid').classList.remove('active');
-  $('viewList').setAttribute('aria-pressed', 'true'); $('viewGrid').setAttribute('aria-pressed', 'false');
-  renderGrid();
-};
-$('sort').onchange = run(list);
+$('sort').onchange = run(async () => { explorerSort = $('sort').value; offset = 0; await list(); });
 $('previous').onclick = run(async () => { offset = Math.max(0, offset - 200); await list(); });
 $('next').onclick = run(async () => { offset += 200; await list(); });
-$('clearSelection').onclick = () => { selected.clear(); renderGrid(); };
+$('clearSelection').onclick = () => { selected.clear(); renderRecordings(); };
 $('choose').onclick = run(async () => {
   await flush();
   await api('chooseLibrary');
@@ -733,15 +872,68 @@ $('applyBulk').onclick = run(async () => {
   await registries(); await list();
   notice(`Completed ${ids.length - errors.length} of ${ids.length}.${errors.length ? '\n' + errors.join('\n') : ''}`, !!errors.length);
 });
-$('search').oninput = () => {
-  clearTimeout($('search').timer);
-  $('search').timer = setTimeout(run(runSearch), 250);
-};
-$('searchType').onchange = run(runSearch);
-$('searchProject').onchange = run(runSearch);
-$('searchFavorites').onchange = run(runSearch);
+$('librarySearch')?.addEventListener('input', () => {
+  clearTimeout($('librarySearch').timer);
+  $('librarySearch').timer = setTimeout(run(async () => {
+    explorerQuery = $('librarySearch').value.trim();
+    offset = 0;
+    await list();
+  }), 200);
+});
+$('chooseAnotherLibrary')?.addEventListener('click', () => $('choose')?.click());
+$('recordingList')?.addEventListener('keydown', (event) => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName)) return;
+  if (!rows.length || $('editorPage') && !$('editorPage').hidden) return;
+  const index = Math.max(0, rows.findIndex((row) => row.id === previewId));
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const next = event.key === 'ArrowDown' ? Math.min(rows.length - 1, index + 1) : Math.max(0, index - 1);
+    selectRecording(rows[next]);
+    document.querySelector(`#recordingList tr[data-index="${next}"]`)?.focus();
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    if (rows[index]) openItem({ ...rows[index], kind: 'recording' });
+  } else if (event.key === ' ') {
+    event.preventDefault();
+    if (rows[index] && rows[index].id !== previewId) selectRecording(rows[index]);
+    else window.sketchPlayer?.toggle();
+  }
+});
+$('recordingList')?.addEventListener('click', (event) => {
+  const row = event.target.closest('tr[data-id]');
+  if (!row) return;
+  const item = rows[Number(row.dataset.index)];
+  if (!item) return;
+  if (event.metaKey || event.ctrlKey) toggleSelect({ ...item, kind: 'recording' });
+  else selectRecording(item);
+});
+$('projectBack')?.addEventListener('click', () => { showPage('library'); list().catch(() => {}); });
+let projectSaveTimer;
+async function saveProjectEditor() {
+  if (!editingProject) return;
+  $('projectSaveState').textContent = 'Saving…';
+  try {
+    const result = await api('saveProject', {
+      id: editingProject.id,
+      name: $('projectName').value.trim() || editingProject.name,
+      description: $('projectNotes').value,
+      revision: editingProject.revision || 0,
+    });
+    editingProject = result.project || editingProject;
+    $('projectSaveState').textContent = 'Saved';
+    await registries();
+  } catch (error) {
+    $('projectSaveState').textContent = 'Not saved — ' + error;
+  }
+}
+for (const id of ['projectName', 'projectNotes']) {
+  $(id)?.addEventListener('input', () => {
+    clearTimeout(projectSaveTimer);
+    projectSaveTimer = setTimeout(() => saveProjectEditor(), 500);
+  });
+}
 
-$('libraryGrid').addEventListener('keydown', (event) => {
+$('libraryGrid')?.addEventListener('keydown', (event) => {
   const items = visibleItems();
   if (!items.length) return;
   if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -771,4 +963,5 @@ window.addEventListener('focus', () => {
 
 setInterval(() => { if (currentPage === 'settings') jobs().catch(() => {}); }, 2000);
 
+mountLibraryPlayer();
 reloadContext();

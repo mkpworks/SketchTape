@@ -1,4 +1,5 @@
 #include "VideoClock.h"
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -100,12 +101,60 @@ static void testManifestRoundTrip() {
     CHECK(missing.status == "incomplete");
 }
 
+static void testWallClock() {
+    std::vector<ClockPoint> points = {
+        {0, 10.0, true, true, 10.0, 1700000000.0},
+        {48000, 11.0, true, false, 11.0, 1700000001.0},
+        {48000, 611.0, true, true, 611.0, 1700000600.0},
+        {96000, 612.0, true, false, 612.0, 1700000601.0},
+    };
+    auto start = wallAtSample(points, 48000, 0);
+    auto mid = wallAtSample(points, 48000, 24000);
+    auto resume = wallAtSample(points, 48000, 48000);
+    auto later = wallAtSample(points, 48000, 72000);
+    CHECK(start && std::abs(*start - 1700000000.0) < 1e-6);
+    CHECK(mid && std::abs(*mid - 1700000000.5) < 1e-3);
+    CHECK(resume && std::abs(*resume - 1700000600.0) < 1e-3);
+    CHECK(later && std::abs(*later - 1700000600.5) < 1e-3);
+
+    const auto dir = std::filesystem::temp_directory_path() / "sketchtape-wall-clock";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream out(dir / "clock.map");
+        out << "0 100000000000 1 1 100000000000 1700000000000000000\n";
+        out << "48000 101000000000 1 0 101000000000\n";
+    }
+    auto read = readClockMap(dir);
+    CHECK(read.size() == 2);
+    CHECK(std::abs(read[0].wallSeconds - 1700000000.0) < 1e-4);
+    CHECK(!std::isfinite(read[1].wallSeconds));
+    auto mapped = wallTimeAt(dir, 0, 48000, "2020-01-01T00:00:00Z");
+    CHECK(mapped && std::abs(*mapped - 1700000000.0) < 1e-3);
+
+    const auto legacy = std::filesystem::temp_directory_path() / "sketchtape-wall-legacy";
+    std::filesystem::remove_all(legacy);
+    std::filesystem::create_directories(legacy);
+    {
+        std::ofstream out(legacy / "clock.map");
+        out << "0 100000000000 1 1 100000000000\n";
+        out << "48000 101000000000 1 0 101000000000\n";
+    }
+    auto first = wallTimeAt(legacy, 0, 48000, "2020-01-01T00:00:00Z");
+    auto next = wallTimeAt(legacy, 48000, 48000, "2020-01-01T00:00:00Z");
+    CHECK(first && next && std::abs(*next - *first - 1.0) < 1e-6);
+    CHECK(first && std::abs(*first - 1577836800.0) < 1.0);
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(legacy);
+}
+
 int main() {
     testSpansAndLookup();
     testVideoTimeMap();
     testPauseGapHold();
     testLateStart();
     testManifestRoundTrip();
+    testWallClock();
     if (failures) {
         std::cerr << failures << " failures\n";
         return 1;

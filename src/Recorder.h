@@ -15,7 +15,7 @@ using Frame = int64_t;
 using Path = std::filesystem::path;
 struct Timing {
     Frame sample = INT64_MIN;
-    uint64_t clockNs = 0;
+    uint64_t clockNs = 0, wallNs = 0;
     bool hostClock = false;
     double beat = NAN, bpm = NAN, left = NAN, right = NAN, bar = NAN, timecodeOrigin = NAN;
     int numerator = 0, denominator = 0;
@@ -66,7 +66,7 @@ std::vector<Frame> marks(const Path &, size_t skip = 0, size_t count = 64);
 struct Marker {
     size_t id = 0; // One-based append ordinal; repeated frame positions remain distinct.
     Frame frame = 0;
-    std::string name, uuid, notes, colour;
+    std::string name, uuid, notes, colour, kind;
 };
 std::vector<Marker> namedMarkers(const Path &, size_t skip = 0, size_t count = 64);
 void renameMarker(const Path &, size_t id, const std::string &name);

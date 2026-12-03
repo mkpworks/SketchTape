@@ -179,6 +179,36 @@ int main(int argc, char **argv) {
             tape.releaseResources();
             tape.setPlayHead(nullptr);
         }
+        {
+            Tape named;
+            named.settings.root = root / "names";
+            std::unique_ptr<AudioProcessorEditor> ui(named.createEditor());
+            TextEditor *project = nullptr;
+            for (auto *child : ui->getChildren())
+                if (auto *field = dynamic_cast<TextEditor *>(child); field && field->getTitle() == "Project name")
+                    project = field;
+            check(project && project->getText() == "Untitled Project",
+                  "project name follows Logic, otherwise Untitled Project");
+            check(named.settings.sessionLabel.empty() && !named.sessionLabelOverridden,
+                  "default project name is not an override");
+            auto commit = [&](const String &text) {
+                project->grabKeyboardFocus();
+                project->setText(text, sendNotification);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            };
+            commit("Session A");
+            check(named.settings.sessionLabel == "Session A" && named.sessionLabelOverridden,
+                  "typed project name becomes the override");
+            commit("");
+            check(named.settings.sessionLabel.empty() && named.sessionLabelOverridden,
+                  "clearing the project name stays cleared");
+            MemoryBlock state;
+            named.getStateInformation(state);
+            Tape restored;
+            restored.setStateInformation(state.getData(), int(state.getSize()));
+            check(restored.sessionLabelOverridden && restored.settings.sessionLabel.empty(),
+                  "cleared project name is remembered");
+        }
         Tape a, b;
         Clock clock;
         MidiBuffer midi;
@@ -202,6 +232,37 @@ int main(int argc, char **argv) {
             if (child->getTitle() == "Play selection")
                 playbackVisible = child->isVisible();
         check(playbackVisible, "playback controls are visible on open");
+        Label *projectLabel = nullptr, *trackLabel = nullptr;
+        TextEditor *projectField = nullptr, *trackField = nullptr;
+        for (auto *child : editor->getChildren()) {
+            if (auto *caption = dynamic_cast<Label *>(child)) {
+                if (caption->getText() == "Project name") projectLabel = caption;
+                if (caption->getText() == "Track name") trackLabel = caption;
+            }
+            if (auto *field = dynamic_cast<TextEditor *>(child)) {
+                if (field->getTitle() == "Project name") projectField = field;
+                if (field->getTitle() == "Track name") trackField = field;
+            }
+        }
+        check(projectLabel && trackLabel && projectField && trackField, "project and track fields are labeled");
+        check(projectLabel->getBottom() <= projectField->getY() + 1 &&
+                  std::abs(projectLabel->getX() - projectField->getX()) <= 4 &&
+                  trackLabel->getBottom() <= trackField->getY() + 1 &&
+                  trackLabel->getX() > projectLabel->getRight(),
+              "project name and track name sit above their fields");
+        check(projectField->getText() == "Test/Project", "saved project name fills the field");
+        check(trackField->getText() == "Test bass", "track field defaults to the Logic track");
+        auto commitProject = [&](const String &text) {
+            projectField->grabKeyboardFocus();
+            projectField->setText(text, sendNotification);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        };
+        commitProject("Live Name");
+        check(a.settings.sessionLabel == "Live Name" && a.sessionLabelOverridden,
+              "editing the project field overrides Logic");
+        commitProject("Test/Project");
+        check(a.settings.sessionLabel == "Test/Project" && a.sessionLabelOverridden,
+              "typed project name stays after an override");
         TextButton *mode = nullptr;
         for (auto *child : editor->getChildren())
             if (auto *button = dynamic_cast<TextButton *>(child); button && button->getTitle() == "Recording mode")
@@ -412,10 +473,20 @@ int main(int argc, char **argv) {
                 a.preview.stop();
                 a.range = {0, markerFrame - 1};
                 chooseMarkerAction(false);
-                check(a.playhead() == markerFrame, "marker menu jumps to the selected frame");
+                check(a.playhead() == markerFrame && a.range.end <= a.range.first,
+                      "marker menu jumps to the selected frame and clears the old selection");
+                a.preview.loop = false;
                 playButton->onClick();
                 check(a.preview.playing && a.playhead() == markerFrame,
-                      "play starts at the jumped marker outside the old selection");
+                      "with loop off, play starts at the jumped marker");
+                stopButton->onClick();
+                a.preview.loop = true;
+                a.preview.position = markerFrame;
+                playButton->onClick();
+                check(a.preview.playing && a.playhead() == 0,
+                      "with loop on and no selection, play starts at the beginning");
+                stopButton->onClick();
+                a.preview.position = markerFrame;
                 a.range = savedRange;
                 chooseMarkerAction(true);
                 auto *renameDialog = dynamic_cast<AlertWindow *>(Component::getCurrentlyModalComponent());
@@ -546,11 +617,20 @@ int main(int argc, char **argv) {
             check(pannedHead == initialHead + std::llround(60.0 * info.frames / wave->getWidth()) &&
                       a.range.first == initialRange.first && a.range.end == initialRange.end,
                   "overview pan cues the centre and preserves the audio selection");
+            a.preview.loop = false;
             playButton->onClick();
             check(a.preview.playing && a.playhead() == pannedHead &&
                       a.range.first == initialRange.first && a.range.end == initialRange.end,
-                  "play starts at the audio under the playhead");
+                  "with loop off, play starts at the audio under the playhead");
             stopButton->onClick();
+            a.preview.loop = true;
+            a.preview.position = pannedHead;
+            playButton->onClick();
+            check(a.preview.playing && a.playhead() == initialRange.first &&
+                      a.range.first == initialRange.first && a.range.end == initialRange.end,
+                  "with loop on, play starts at the selected loop");
+            stopButton->onClick();
+            a.preview.loop = false;
             const auto beforeGrip = viewport();
             gesture(float(beforeGrip.getX() + 2), float(beforeGrip.getX() + 62));
             const auto leftResized = viewport();

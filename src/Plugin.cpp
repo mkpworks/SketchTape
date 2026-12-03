@@ -202,6 +202,14 @@ void Tape::toggleCapture() {
             recorder.stop();
         } else {
             auto s = settings;
+            if (!sessionLabelOverridden && s.sessionLabel.empty()) {
+                // The editor scan ignores the plug-in window. Only look again when it has not run.
+                if (hostProject.empty())
+                    if (auto found = logicProjectName(nullptr); found.available)
+                        hostProject = std::move(found.name);
+                if (!hostProject.empty())
+                    s.sessionLabel = hostProject;
+            }
             if (s.label.empty())
                 s.label = hostName.empty() ? "Track" : hostName;
             s.cap = std::llround(minutes * 60 * s.rate);
@@ -339,6 +347,7 @@ void Tape::getStateInformation(MemoryBlock &out) {
     x.setAttribute("projectId", String(settings.projectId));
     x.setAttribute("sessionId", String(settings.sessionId));
     x.setAttribute("session", String(settings.sessionLabel));
+    x.setAttribute("sessionOverridden", sessionLabelOverridden);
     x.setAttribute("label", String(settings.label));
     x.setAttribute("follow", settings.follow);
     x.setAttribute("markerSpace", markerSpace);
@@ -410,6 +419,9 @@ void Tape::setStateInformation(const void *data, int size) {
     // Legacy state has no trustworthy project-wide identity. Assign once and persist.
     if (settings.projectId.empty()) settings.projectId = uuid();
     settings.sessionLabel = x->getStringAttribute("session").toStdString();
+    sessionLabelOverridden = x->hasAttribute("sessionOverridden")
+                                 ? x->getBoolAttribute("sessionOverridden")
+                                 : !settings.sessionLabel.empty();
     settings.label = x->getStringAttribute("label").toStdString();
     settings.follow = x->getBoolAttribute("follow");
     markerSpace = x->getBoolAttribute("markerSpace", true);

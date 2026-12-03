@@ -11,5 +11,6 @@ struct MusicalSegment {
 };
 std::vector<MusicalSegment> readMusicalMap(const Path &);
 uint64_t hostNanos();
+uint64_t wallClockNs();
 std::string bootIdentifier();
 } // namespace sketch

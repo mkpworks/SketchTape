@@ -199,7 +199,12 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                             let folder = response["folder"] as? String ?? URL(fileURLWithPath: path).deletingLastPathComponent().path
                             self.playbackLease = Darwin.open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                             guard self.playbackLease >= 0, flock(self.playbackLease, LOCK_SH | LOCK_NB) == 0 else { self.stopPlayback(); throw NSError(domain: "Recording is being managed; retry playback", code: 1) }
-                            self.player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)); self.player?.play(); replyHandler(["playing": true, "position": 0.0, "duration": self.player?.duration ?? 0, "finalized": true], nil)
+                            self.player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
+                            let seconds = arguments["seconds"] as? Double ?? 0
+                            if seconds.isFinite { self.player?.currentTime = max(0, min(seconds, self.player?.duration ?? 0)) }
+                            let autostart = arguments["autostart"] as? Bool ?? true
+                            if autostart { self.player?.play() }
+                            replyHandler(["playing": self.player?.isPlaying ?? false, "position": self.player?.currentTime ?? 0, "duration": self.player?.duration ?? 0, "finalized": true], nil)
                         }
                         catch { self.stopPlayback(); replyHandler(nil, error.localizedDescription) }
                     } else if operation == "revealInFinder" || operation == "exportWave" || operation == "exportAAC", let path = response["path"] as? String {
@@ -235,6 +240,8 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             case "resume": player?.play()
             case "stop": stopPlayback()
             case "seek": if let seconds = arguments["seconds"] as? Double, seconds.isFinite { player?.currentTime = max(0, min(seconds, player?.duration ?? 0)) }
+            case "loop": player?.numberOfLoops = (arguments["enabled"] as? Bool == true) ? -1 : 0
+            case "poll": break
             default: break
             }
             let state: [String: Any] = ["position": player?.currentTime ?? 0, "duration": player?.duration ?? 0, "playing": (player?.isPlaying ?? false) as Bool]
@@ -267,7 +274,7 @@ final class LibraryApp: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             }
             return
         }
-        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction", "getImageCanvas", "saveImageCanvas", "currentSequence", "changesSince", "listLibrarySources", "addLibrarySource", "scanLibrarySource", "importAudio", "saveClip", "exportSelection"]
+        let allowed: Set<String> = ["listImages", "getImage", "updateImageMetadata", "linkImage", "unlinkImage", "deleteImage", "imageStorageStatistics", "listMusicPlaylists", "exportCollectionToMusic", "createJob", "getJobs", "cancelJob", "executeJob", "refresh", "rebuild", "listRecordings", "getRecording", "getWaveform", "updateRecordingMetadata", "getMarkers", "placeMarker", "stepMarker", "listProjects", "saveProject", "listCollections", "saveCollection", "deleteCollection", "getStorageStatistics", "archiveLossless", "exportAAC", "play", "revealInFinder", "exportWave", "searchLibrary", "loadEditor", "saveRecordingFields", "saveVisualFields", "listVideoSources", "previewVideoFrame", "saveVideoKeyframe", "publishVideoSource", "editorContext", "editorHostAction", "getImageCanvas", "saveImageCanvas", "currentSequence", "changesSince", "listLibrarySources", "addLibrarySource", "scanLibrarySource", "importAudio", "saveClip", "exportSelection"]
         guard allowed.contains(operation) else { replyHandler(nil, "Unsupported operation"); return }
         if operation == "exportWave" || operation == "exportAAC" ||
             (operation == "createJob" && ["exportWave", "exportAAC"].contains(arguments["jobOperation"] as? String ?? "")) {

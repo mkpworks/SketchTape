@@ -3,7 +3,11 @@
 #include <optional>
 
 namespace sketch {
-std::optional<Frame> createMarker(const Path &, Frame position, Frame available);
+inline constexpr char startMarkerKind[] = "start";
+inline bool isStartMarker(const Marker &marker) { return marker.kind == startMarkerKind; }
+// name is optional. The kind argument is ignored; start-recording markers are no longer created.
+std::optional<Frame> createMarker(const Path &, Frame position, Frame available,
+                                  const std::string &name = {}, const std::string &kind = {});
 bool stepMarkerHistory(const Path &, bool redo);
 std::pair<bool, bool> markerHistory(const Path &);
 void moveMarker(const Path &, size_t id, Frame);

@@ -1,5 +1,6 @@
 #include "Library.h"
 #include "MarkerEdits.h"
+#include "RecordingId.h"
 #include "Media.h"
 #include "MusicAutomation.h"
 #include "MusicalMap.h"
@@ -388,6 +389,20 @@ NSString *ftsMatchQuery(NSString *query) {
     return videoKeyframe::ftsQuery(query);
 }
 
+NSArray *markerArray(const Path &path) {
+    NSMutableArray *markers = [NSMutableArray array];
+    for (auto &marker : namedMarkers(path, 0, SIZE_MAX))
+        [markers addObject:@{
+            @"id" : ns(marker.uuid),
+            @"frame" : @(marker.frame),
+            @"name" : ns(marker.name),
+            @"notes" : ns(marker.notes),
+            @"colour" : ns(marker.colour),
+            @"kind" : ns(marker.kind)
+        }];
+    return markers;
+}
+
 NSString *appleQuote(NSString *value) {
     auto escaped = [value stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
     escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
@@ -470,6 +485,24 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
         int offset = std::max(0, [a[@"offset"] intValue]);
         NSMutableArray *hits = [NSMutableArray array];
         if (!query.length) return @{@"hits" : @[], @"offset" : @(offset), @"limit" : @(limit)};
+        const auto idQuery = sketch::recordingIdFromQuery(utf(query));
+        if (!idQuery.empty()) {
+            Statement exact(c.db, "SELECT r.json FROM recordings r WHERE lower(r.id)=? LIMIT 1");
+            exact.bind(1, ns(idQuery));
+            if (exact.next()) {
+                auto data = [exact.text(0) dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *r = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                [hits addObject:@{
+                    @"kind" : @"recording",
+                    @"recordingId" : string(r[@"id"]),
+                    @"title" : string(r[@"title"]),
+                    @"excerpt" : @"",
+                    @"projectName" : string(r[@"projectName"]),
+                    @"createdUTC" : string(r[@"createdUTC"])
+                }];
+            }
+            return @{@"hits" : hits, @"offset" : @0, @"limit" : @(limit), @"idQuery" : @YES};
+        }
         NSString *match = ftsMatchQuery(query);
         {
             std::string sql = "SELECT r.json FROM recordings r WHERE r.id IN (SELECT id FROM search WHERE search MATCH ?) "
@@ -743,18 +776,27 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
                             : [sort isEqual:@"duration"] ? "r.seconds DESC"
                                                          : "r.created DESC";
         NSString *query = string(a[@"query"]), *project = string(a[@"projectId"]);
-        std::string sql =
-            "SELECT r.json FROM recordings r WHERE (?='' OR r.project=?) AND (?=0 OR r.favorite=1)";
-        if (query.length)
-            sql += " AND r.id IN (SELECT id FROM search WHERE search MATCH ?)";
+        const auto idQuery = sketch::recordingIdFromQuery(utf(query));
+        std::string sql;
+        if (!idQuery.empty())
+            sql = "SELECT r.json FROM recordings r WHERE lower(r.id)=?";
+        else {
+            sql = "SELECT r.json FROM recordings r WHERE (?='' OR r.project=?) AND (?=0 OR r.favorite=1)";
+            if (query.length)
+                sql += " AND r.id IN (SELECT id FROM search WHERE search MATCH ?)";
+        }
         sql += " ORDER BY " + order + ",r.id LIMIT ? OFFSET ?";
         Statement q(c.db, sql.c_str());
-        q.bind(1, project);
-        q.bind(2, project);
-        sqlite3_bind_int(q.stmt, 3, [a[@"favorites"] boolValue]);
-        int n = 4;
-        if (query.length)
-            q.bind(n++, ftsMatchQuery(query));
+        int n = 1;
+        if (!idQuery.empty())
+            q.bind(n++, ns(idQuery));
+        else {
+            q.bind(n++, project);
+            q.bind(n++, project);
+            sqlite3_bind_int(q.stmt, n++, [a[@"favorites"] boolValue]);
+            if (query.length)
+                q.bind(n++, ftsMatchQuery(query));
+        }
         sqlite3_bind_int(q.stmt, n++, std::clamp(a[@"limit"] ? [a[@"limit"] intValue] : 200, 1, 500));
         sqlite3_bind_int(q.stmt, n, std::max(0, [a[@"offset"] intValue]));
         NSMutableArray *rows = [NSMutableArray array];
@@ -763,6 +805,30 @@ NSDictionary *perform(const Path &root, Catalog &c, NSDictionary *request) {
             [rows addObject:[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]];
         }
         return @{@"recordings" : rows};
+    }
+    if ([op isEqual:@"placeMarker"] || [op isEqual:@"stepMarker"]) {
+        auto path = resolve(c, root, string(a[@"id"]));
+        size_t count = 0;
+        Frame available = 0;
+        {
+            Lock directory(path, true);
+            count = namedMarkers(path, 0, SIZE_MAX).size();
+            if ([op isEqual:@"placeMarker"])
+                available = inspect(path).frames;
+        }
+        if (a[@"markerCount"] && [a[@"markerCount"] unsignedLongLongValue] != count)
+            throw std::runtime_error("Markers changed in another window; reload before saving");
+        if ([op isEqual:@"placeMarker"]) {
+            require(available > 0, "This recording has no audio to mark");
+            require(a[@"frame"] && [a[@"frame"] isKindOfClass:NSNumber.class], "Missing marker frame");
+            auto created = createMarker(path, [a[@"frame"] longLongValue], available);
+            require(created.has_value(), "A marker already exists at that position");
+        } else {
+            const bool redo = [a[@"redo"] boolValue];
+            require(stepMarkerHistory(path, redo), redo ? "Nothing to redo" : "Nothing to undo");
+        }
+        Lock directory(path, true);
+        return @{@"recordingId" : string(a[@"id"]), @"markers" : markerArray(path)};
     }
     if ([op isEqual:@"getWaveform"]) {
         auto path = resolve(c, root, string(a[@"id"]));

@@ -119,38 +119,42 @@ static void testGumroadMock() {
 }
 
 static void testPlaybackHelper() {
-    CHECK(playStartFrame(100, 0, 100, 10.0) == 0); // shorter than 30 s -> start
-    CHECK(playStartFrame(480000, 0, 480000, 48000.0) == 0); // 10 s tape -> start
-    CHECK(playStartFrame(0, 0, 480000, 48000.0) == 0); // start resumes
-    CHECK(playStartFrame(100, 0, 200, 48000.0) == 100); // interior
-    const Frame end = Frame(60 * 48000);
-    CHECK(playStartFrame(end, 0, end, 48000.0) == end - 30 * 48000);
-
     CHECK(previewRatesMatch(0, 48000));
     CHECK(previewRatesMatch(48000, 48000));
     CHECK(!previewRatesMatch(44100, 48000));
     CHECK(!previewRatesMatch(48000, 0));
 
     const Range loop{100, 200};
-    auto outside = playbackCue(5000, loop, 10000, true, 48000);
+    auto outside = playbackCue(5000, loop, 10000, true);
     CHECK(outside.range.first == 100 && outside.range.end == 200 && outside.start == 100);
-    auto atEnd = playbackCue(200, loop, 10000, true, 48000);
+    auto atEnd = playbackCue(200, loop, 10000, true);
     CHECK(atEnd.start == 100 && atEnd.range.end == 200);
-    auto inside = playbackCue(150, loop, 10000, true, 48000);
-    CHECK(inside.start == 150 && inside.range.first == 100 && inside.range.end == 200);
-    auto once = playbackCue(5000, loop, 10000, false, 48000);
+    auto inside = playbackCue(150, loop, 10000, true);
+    CHECK(inside.start == 100 && inside.range.first == 100 && inside.range.end == 200);
+    auto resumeInside = playbackCue(150, loop, 10000, true, true);
+    CHECK(resumeInside.start == 150 && resumeInside.range.first == 100);
+    auto resumeOutside = playbackCue(5000, loop, 10000, true, true);
+    CHECK(resumeOutside.start == 100 && resumeOutside.range.end == 200);
+    auto once = playbackCue(5000, loop, 10000, false);
     CHECK(once.range.first == 0 && once.range.end == 10000 && once.start == 5000);
-    auto whole = playbackCue(10000, {0, 0}, 10000, true, 48000);
+    auto onceInside = playbackCue(150, loop, 10000, false);
+    CHECK(onceInside.range.first == 0 && onceInside.range.end == 10000 && onceInside.start == 150);
+    auto atTapeEnd = playbackCue(10000, loop, 10000, false);
+    CHECK(atTapeEnd.start == 100 && atTapeEnd.range.first == 0 && atTapeEnd.range.end == 10000);
+    auto atTapeEndNoLoop = playbackCue(10000, {0, 0}, 10000, false);
+    CHECK(atTapeEndNoLoop.start == 0 && atTapeEndNoLoop.range.end == 10000);
+    auto resumeAtEnd = playbackCue(10000, loop, 10000, false, true);
+    CHECK(resumeAtEnd.range.end <= resumeAtEnd.range.first);
+    auto whole = playbackCue(10000, {0, 0}, 10000, true);
     CHECK(whole.start == 0 && whole.range.first == 0 && whole.range.end == 10000);
-
-    auto underHead = playTransportCue(1500, 10000);
+    auto point = playbackCue(1500, {250, 250}, 10000, true);
+    CHECK(point.start == 0 && point.range.first == 0 && point.range.end == 10000);
+    auto underHead = playbackCue(1500, {0, 0}, 10000, false);
     CHECK(underHead.start == 1500 && underHead.range.first == 0 && underHead.range.end == 10000);
-    auto leader = playTransportCue(10000, 10000);
-    CHECK(leader.start == 0 && leader.range.end == 10000);
-    auto before = playTransportCue(-5, 10000);
-    CHECK(before.start == 0 && before.range.first == 0);
-    CHECK(playTransportCue(0, 10000).start == 0);
-    CHECK(playTransportCue(40, 0).range.end == 0);
+    auto before = playbackCue(-5, {0, 0}, 10000, false);
+    CHECK(before.range.end <= before.range.first);
+    CHECK(playbackCue(0, {0, 0}, 10000, false).start == 0);
+    CHECK(playbackCue(40, {0, 0}, 0, false).range.end == 0);
 
     CHECK(returnToStartFrame({100, 400}, 1000) == 100);
     CHECK(returnToStartFrame({0, 0}, 1000) == 0);

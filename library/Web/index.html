@@ -11,8 +11,9 @@
 <body>
 <section id="editorPage" hidden>
   <header id="editorHeader">
-    <button type="button" id="editorBack" aria-label="Back to library">Back</button>
+    <button type="button" id="editorBack" aria-label="Back to Library">Back to Library</button>
     <h1 id="editorHeading">Editor</h1>
+    <button type="button" id="editorCopyId" aria-label="Copy recording ID">Copy ID</button>
     <div class="toolbar" id="editorTransport" aria-label="Playback">
       <button type="button" id="editorPlay" class="transport-btn" aria-label="Play"><span class="icon-play" aria-hidden="true"></span></button>
       <button type="button" id="editorPause" class="transport-btn" aria-label="Pause"><span class="icon-pause" aria-hidden="true"></span></button>
@@ -48,6 +49,7 @@
           <img id="editorVideoFrame" alt="Video frame at playhead">
           <p id="editorVideoLabel" class="muted">Captured video</p>
         </div>
+        <div id="editorPlayerHost"></div>
         <canvas id="editorWaveform" width="1024" height="180" aria-label="Recording waveform with markers"></canvas>
         <div id="editorMarkerThumbs" aria-label="Images attached to markers"></div>
         <div id="imageCanvas" hidden>
@@ -67,7 +69,14 @@
     <aside id="editorInfo" class="info-panel" hidden>
       <h2>Info</h2>
       <label>Description<textarea id="editorNotes" rows="5" placeholder="Recording or visual description"></textarea></label>
-      <label>Tags<input id="editorTags" placeholder="Tags, separated by commas"></label>
+      <div class="tag-editor">
+        <span class="field-label">Tags</span>
+        <div id="editorTagChips" class="tag-chips" role="list" aria-label="Tags"></div>
+        <input id="editorTagAdd" type="text" placeholder="Add a tag" aria-label="Add a tag" list="editorTagSuggestions" autocomplete="off">
+        <datalist id="editorTagSuggestions"></datalist>
+        <input id="editorTags" class="visually-hidden" tabindex="-1" aria-hidden="true">
+      </div>
+      <label>Project<select id="editorProject"><option value="">No project</option></select></label>
       <label>Status<select id="editorStatus"><option>Unreviewed</option><option>Keep</option><option>Used</option><option>Archived</option></select></label>
       <label class="check"><input id="editorFavorite" type="checkbox"> Favorite</label>
       <details id="editorTechnical"><summary>Technical details</summary><pre id="editorMeta"></pre></details>
@@ -106,39 +115,27 @@
 
 <div id="workspaceShell">
   <header class="app-header">
-    <div>
-      <small>SKETCHTAPE</small>
-      <h1>Library</h1>
-    </div>
+    <h1>Library</h1>
     <nav class="page-nav" aria-label="Primary">
-      <button type="button" id="navLibrary" class="nav active" aria-current="page">Record</button>
-      <button type="button" id="navSearch" class="nav">Search</button>
+      <button type="button" id="navLibrary" class="nav active" aria-current="page">Library</button>
+      <button type="button" id="navImages" class="nav">Images</button>
       <button type="button" id="navSettings" class="nav" title="Settings">Settings</button>
     </nav>
-    <div class="toolbar">
+    <details class="library-picker">
+      <summary>Library</summary>
       <button type="button" id="choose">Choose library…</button>
-      <button type="button" id="addImage" aria-label="Add image">Add Image…</button>
-      <button type="button" id="pasteImage" aria-label="Paste image">Paste Image</button>
-      <button type="button" id="captureImage" aria-label="Capture screenshot">Capture</button>
-    </div>
+    </details>
   </header>
-  <div id="notice" role="status" aria-live="polite">Opening library…</div>
+  <div id="notice" role="alert" hidden></div>
   <div id="toast" role="status" aria-live="polite" hidden></div>
 
   <section id="libraryPage" class="page">
     <aside id="sidebar" class="sidebar">
       <button type="button" id="sidebarToggle" aria-expanded="true" aria-controls="sidebarBody">Sidebar</button>
       <div id="sidebarBody">
-        <p class="muted record-hint">Standalone capture uses the native Record panel. This page browses and annotates the shared library.</p>
         <h2>Browse</h2>
         <button type="button" id="filterRecent" class="side-btn">Recent</button>
         <button type="button" id="filterFavorites" class="side-btn">Favorites</button>
-        <h2>Type</h2>
-        <div class="filter-row" role="group" aria-label="Library type">
-          <button type="button" id="filterAll" class="chip active" aria-pressed="true">All</button>
-          <button type="button" id="filterRecordings" class="chip" aria-pressed="false">Recordings</button>
-          <button type="button" id="filterImages" class="chip" aria-pressed="false">Images</button>
-        </div>
         <h2>Projects</h2>
         <div id="projects"></div>
         <button type="button" id="newProject">+ New project</button>
@@ -148,18 +145,22 @@
       </div>
     </aside>
     <section class="browser" id="libraryBrowser">
+      <div id="libraryPlayerHost"></div>
       <div class="browser-bar">
-        <h2 id="scope">All</h2>
-        <div class="toolbar">
-          <button type="button" id="viewGrid" class="chip active" aria-pressed="true">Grid</button>
-          <button type="button" id="viewList" class="chip" aria-pressed="false">List</button>
-          <select id="sort" aria-label="Sort">
-            <option value="date">Newest first</option>
-            <option value="title">Title</option>
-            <option value="bytes">Largest first</option>
-            <option value="duration">Longest first</option>
-          </select>
-        </div>
+        <h2 id="scope">Recordings</h2>
+        <label class="search-field library-search">
+          <span class="visually-hidden">Search recordings</span>
+          <input id="librarySearch" type="search" placeholder="Search recordings or paste an ID" aria-label="Search recordings" autocomplete="off">
+        </label>
+        <select id="sort" aria-label="Sort recordings">
+          <option value="date">Newest first</option>
+          <option value="title">Title</option>
+          <option value="duration">Longest first</option>
+        </select>
+      </div>
+      <div id="recordingMiss" class="recording-miss" hidden>
+        <p>Recording not found in this library</p>
+        <button type="button" id="chooseAnotherLibrary">Choose another library</button>
       </div>
       <div id="bulkToolbar" class="toolbar bulk" hidden>
         <span id="bulkCount">0 selected</span>
@@ -177,8 +178,21 @@
         <button type="button" id="applyBulk">Apply</button>
         <button type="button" id="clearSelection">Clear</button>
       </div>
-      <div id="libraryGrid" class="library-grid" tabindex="0" aria-label="Library items" role="listbox" aria-multiselectable="true"></div>
-      <div class="toolbar">
+      <div id="recordingScroll" class="recording-scroll">
+        <table id="recordingList" class="recording-list" aria-label="Recordings">
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Project</th>
+              <th scope="col">Duration</th>
+              <th scope="col">Recorded</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p id="recordingEmpty" class="muted" hidden>No recordings in this view.</p>
+      <div id="recordingPager" class="toolbar" hidden>
         <button type="button" id="previous">Previous page</button>
         <span id="page"></span>
         <button type="button" id="next">Next page</button>
@@ -193,28 +207,30 @@
     </section>
   </section>
 
-  <section id="searchPage" class="page" hidden>
-    <div class="search-shell">
-      <label class="search-field">
-        <span class="visually-hidden">Search library</span>
-        <input id="search" type="search" placeholder="Search by words, emoji tags, or leave blank to browse" aria-label="Search library">
-      </label>
-      <div class="toolbar filters">
-        <select id="searchType" aria-label="Type filter">
-          <option value="">All types</option>
-          <option value="recording">Recordings</option>
-          <option value="visual">Images</option>
-        </select>
-        <select id="searchProject" aria-label="Project filter"><option value="">All projects</option></select>
-        <select id="searchSort" aria-label="Sort">
-          <option value="relevance">Relevance</option>
-          <option value="date">Newest</option>
-          <option value="title">Title</option>
-        </select>
-        <label class="check"><input id="searchFavorites" type="checkbox"> Favorites</label>
+  <section id="imagesPage" class="page" hidden>
+    <div class="browser">
+      <div class="browser-bar">
+        <h2>Images</h2>
+        <div class="toolbar">
+          <button type="button" id="addImage" aria-label="Add image">Add Image…</button>
+          <button type="button" id="pasteImage" aria-label="Paste image">Paste Image</button>
+          <button type="button" id="captureImage" aria-label="Capture screenshot">Capture</button>
+        </div>
       </div>
-      <div id="activeTagFilters" class="filter-row" aria-label="Active tag filters"></div>
-      <div id="searchHits" class="search-results" role="list"></div>
+      <p class="muted">Screen Recording permission is requested only when you use Capture. Manage it in Settings.</p>
+      <div id="libraryGrid" class="library-grid" tabindex="0" aria-label="Images" role="listbox"></div>
+    </div>
+  </section>
+
+  <section id="projectPage" class="page" hidden>
+    <div class="settings-shell">
+      <button type="button" id="projectBack">Back to Library</button>
+      <h2 id="projectHeading">Project</h2>
+      <label>Name<input id="projectName" aria-label="Project name"></label>
+      <label>Notes<textarea id="projectNotes" rows="6" aria-label="Project notes"></textarea></label>
+      <p id="projectSaveState" role="status">Saved</p>
+      <h2>Images</h2>
+      <div id="projectImages" class="library-grid" aria-label="Project images"></div>
     </div>
   </section>
 
@@ -264,6 +280,8 @@
   </form>
 </dialog>
 
+<script src="identity.js"></script>
+<script src="player.js"></script>
 <script src="library.js"></script>
 <script src="images.js"></script>
 <script src="editor/editor.js"></script>

@@ -4,20 +4,6 @@
 
 namespace sketch {
 
-// Pure helper for Play when the head sits on the last frame of a range.
-inline Frame playStartFrame(Frame playhead, Frame rangeFirst, Frame rangeEnd, double rate,
-                            double rewindSeconds = 30.0) {
-    if (rangeEnd <= rangeFirst)
-        return rangeFirst;
-    const Frame end = rangeEnd;
-    if (playhead < end)
-        return std::clamp(playhead, rangeFirst, end - 1);
-    const Frame rewind = std::max<Frame>(0, Frame(std::llround(rewindSeconds * rate)));
-    if (rewind == 0 || end - rangeFirst <= rewind)
-        return rangeFirst;
-    return end - rewind;
-}
-
 // A host rate of 0 means the processor has not been prepared yet. Seeking must
 // still work; audible preview waits until a known rate actually disagrees.
 inline bool previewRatesMatch(double hostRate, double tapeRate) {
@@ -46,39 +32,38 @@ inline Frame returnToStartFrame(Range selection, Frame tapeFrames) {
     return 0;
 }
 
-// Loop playback stays inside the selection. A playhead outside that selection
-// starts at its first frame. With looping off, a playhead inside the selection
-// plays the selection, and a playhead outside plays the rest of the tape.
-inline PlaybackCue playbackCue(Frame playhead, Range selection, Frame tapeFrames, bool loop, double rate) {
+// One rule for Play, seek, and the loop checkbox.
+// A selected loop is only a real range (end > first). A click point is not a loop.
+// From stopped (resume = false): loop on starts at the region start; loop off starts
+// under the playhead and stops at the end of the tape. Play at the end of the tape
+// wraps to the loop start, or the first sample when there is no loop.
+// While playing (resume = true): stay inside the same region; a seek outside a
+// checked loop jumps to that loop's start.
+inline PlaybackCue playbackCue(Frame playhead, Range selection, Frame tapeFrames, bool loop,
+                               bool resume = false) {
     tapeFrames = std::max<Frame>(0, tapeFrames);
+    if (tapeFrames <= 0)
+        return {};
     const bool selected = selection.end > selection.first;
-    Range bounds = selected ? selection : Range{0, tapeFrames};
-    bounds.first = std::clamp(bounds.first, Frame{0}, tapeFrames);
-    bounds.end = std::clamp(bounds.end, bounds.first, tapeFrames);
     auto contains = [](Range region, Frame frame) {
         return frame >= region.first && frame < region.end;
     };
-    if (loop && bounds.end > bounds.first)
-        return {bounds, contains(bounds, playhead) ? playhead : bounds.first};
-    if (selected && contains(bounds, playhead))
-        return {bounds, playhead};
-    if (tapeFrames <= 0)
+    if (loop) {
+        Range bounds = selected ? selection : Range{0, tapeFrames};
+        bounds.first = std::clamp(bounds.first, Frame{0}, tapeFrames);
+        bounds.end = std::clamp(bounds.end, bounds.first, tapeFrames);
+        if (bounds.end <= bounds.first)
+            return {};
+        if (resume && contains(bounds, playhead))
+            return {bounds, playhead};
+        return {bounds, bounds.first};
+    }
+    if (contains(Range{0, tapeFrames}, playhead))
+        return {Range{0, tapeFrames}, playhead};
+    if (resume || playhead < tapeFrames)
         return {};
-    Frame start = playhead;
-    if (!contains(Range{0, tapeFrames}, start))
-        start = playStartFrame(std::max(playhead, tapeFrames), 0, tapeFrames, rate);
-    return {Range{0, tapeFrames}, start};
-}
-
-// The play button starts on the sample under the playhead and continues through
-// the recording. The leader and any other frame outside the recording have no
-// audio, so playback starts at the first sample instead.
-inline PlaybackCue playTransportCue(Frame playhead, Frame tapeFrames) {
-    tapeFrames = std::max<Frame>(0, tapeFrames);
-    if (tapeFrames <= 0)
-        return {};
-    const Frame start = playhead >= 0 && playhead < tapeFrames ? playhead : 0;
-    return {Range{0, tapeFrames}, start};
+    const Frame wrap = selected ? std::clamp(selection.first, Frame{0}, tapeFrames - 1) : 0;
+    return {Range{0, tapeFrames}, wrap};
 }
 
 } // namespace sketch

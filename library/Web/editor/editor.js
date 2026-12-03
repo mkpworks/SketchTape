@@ -314,13 +314,47 @@
     });
   }
 
+  function recordingTags() {
+    if ($('editorTagChips'))
+      return [...document.querySelectorAll('#editorTagChips [data-tag]')].map((chip) => chip.dataset.tag);
+    return ($('editorTags')?.value || '').split(',').map((value) => value.trim()).filter(Boolean);
+  }
+
+  function renderTagChips(tags) {
+    const host = $('editorTagChips');
+    const unique = [...new Set((tags || []).map((tag) => String(tag).trim()).filter(Boolean))];
+    if ($('editorTags')) $('editorTags').value = unique.join(', ');
+    if (!host) return;
+    host.replaceChildren(...unique.map((tag) => {
+      const chip = document.createElement('span');
+      chip.className = 'tag-chip';
+      chip.dataset.tag = tag;
+      chip.setAttribute('role', 'listitem');
+      chip.append(document.createTextNode(tag));
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove tag ${tag}`);
+      remove.textContent = '×';
+      remove.onclick = () => {
+        renderTagChips(recordingTags().filter((item) => item !== tag));
+        markDirty();
+      };
+      chip.append(remove);
+      return chip;
+    }));
+  }
+
   function patchRecording() {
+    const project = $('editorProject');
+    const option = project?.selectedOptions?.[0];
     return {
       title: $('editorTitle').value,
       notes: $('editorNotes').value,
-      tags: [...new Set($('editorTags').value.split(',').map((v) => v.trim()).filter(Boolean))],
+      tags: recordingTags(),
       favorite: $('editorFavorite')?.checked || false,
       status: $('editorStatus')?.value || 'Unreviewed',
+      projectId: project ? project.value : (recording?.projectId || ''),
+      projectName: option ? (option.dataset.name || option.textContent || '') : (recording?.projectName || ''),
     };
   }
 
@@ -454,10 +488,48 @@
     }));
   }
 
+  function usePlaybackAdapter() {
+    const player = window.sketchPlayer;
+    if (!player) return;
+    if (editorContext?.capabilities?.host === 'au') {
+      player.adapter = {
+        play: ({ id, seconds }) => api('editorHostAction', {
+          action: 'play', id, seconds, generation: editorContext?.generation,
+        }),
+        control: (action, extra) => api('editorHostAction', {
+          action, ...(extra || {}), generation: editorContext?.generation,
+        }),
+        placeMarker: (args) => api('placeMarker', args),
+        stepMarker: (args) => api('stepMarker', args),
+      };
+    } else {
+      player.useLibraryAdapter?.();
+    }
+  }
+
+  async function attachSharedPlayer() {
+    const host = $('editorPlayerHost');
+    const player = window.sketchPlayer;
+    if (!host || !player || !recording?.id) return;
+    usePlaybackAdapter();
+    player.attach(host, {
+      compact: false,
+      showIdentity: false,
+      onTick(current) {
+        const known = Number(current.duration) || Number(recording?.duration) || 0;
+        if ($('editorPosition'))
+          $('editorPosition').textContent = known > 0 ? `${duration(current.position || 0)} / ${duration(known)}` : 'Duration unavailable';
+      },
+    });
+    if (player.currentId() !== recording.id) await player.load(recording.id);
+    else player.paint();
+  }
+
   async function showRecordingEditor() {
     mode = 'recording';
     activeImage = null;
-    $('editorWaveform').hidden = false;
+    $('editorWaveform').hidden = true;
+    await attachSharedPlayer();
     $('editorMarkerThumbs').hidden = false;
     $('imageCanvas').hidden = true;
     $('editorToolbar').hidden = true;
@@ -482,7 +554,7 @@
     $('editorHeading').textContent = humanTitle(image, 'image');
     $('editorTitle').value = image.title || '';
     $('editorNotes').value = image.caption || image.notes || '';
-    $('editorTags').value = (image.tags || []).join(', ');
+    renderTagChips(image.tags || []);
     $('editorMeta').textContent = [
       `ID ${image.id}`,
       `${image.width || '?'} × ${image.height || '?'}`,
@@ -554,7 +626,16 @@
       $('workspaceShell').hidden = true;
       $('editorTitle').value = recording.title || '';
       $('editorNotes').value = recording.notes || '';
-      $('editorTags').value = (recording.tags || []).join(', ');
+      renderTagChips(recording.tags || []);
+      const suggestions = $('editorTagSuggestions');
+      if (suggestions) {
+        suggestions.replaceChildren(...(window.__libraryTags || []).map((tag) => {
+          const option = document.createElement('option');
+          option.value = tag;
+          return option;
+        }));
+      }
+      await fillEditorProjects(recording.projectId || '');
       if ($('editorFavorite')) $('editorFavorite').checked = !!recording.favorite;
       if ($('editorStatus')) $('editorStatus').value = recording.status || 'Unreviewed';
       $('editorSaveState').textContent = 'Saved';
@@ -675,7 +756,7 @@
       const patch = {
         title: $('editorTitle').value,
         caption: $('editorNotes').value,
-        tags: [...new Set($('editorTags').value.split(',').map((v) => v.trim()).filter(Boolean))],
+        tags: recordingTags(),
       };
       $('editorSaveState').textContent = 'Saving…';
       const result = await api('saveVisualFields', {
@@ -703,7 +784,40 @@
     }, 500);
   }
 
+  async function fillEditorProjects(selectedId) {
+    const select = $('editorProject');
+    if (!select) return;
+    let projects = [];
+    try { projects = (await api('listProjects')).projects || []; } catch (_) {}
+    select.replaceChildren();
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'No project';
+    select.append(none);
+    for (const project of projects) {
+      const option = document.createElement('option');
+      option.value = project.id;
+      option.dataset.name = project.name || '';
+      option.textContent = project.name || 'Untitled Project';
+      select.append(option);
+    }
+    select.value = [...select.options].some((option) => option.value === selectedId) ? selectedId : '';
+  }
+
   async function transport(action) {
+    if (window.sketchPlayer && mode === 'recording' && $('editorPlayerHost')?.childElementCount) {
+      try {
+        if (action === 'play') await window.sketchPlayer.play();
+        else if (action === 'pause') await window.sketchPlayer.pause();
+        else if (action === 'stop') await window.sketchPlayer.stopAudio();
+        playing = !!window.sketchPlayer.playing;
+      } catch (e) {
+        $('editorPlaybackHint').hidden = false;
+        $('editorPlaybackHint').textContent = String(e);
+        notice(String(e), true);
+      }
+      return;
+    }
     try {
       if (action === 'play') {
         const result = await api('editorHostAction', {
@@ -727,7 +841,8 @@
   }
 
   function updatePosition(pos, dur) {
-    $('editorPosition').textContent = `${duration(pos || 0)} / ${duration(dur || 0)}`;
+    const known = Number(dur) || Number(recording?.duration) || 0;
+    $('editorPosition').textContent = known > 0 ? `${duration(pos || 0)} / ${duration(known)}` : (recording ? 'Duration unavailable' : '—');
     refreshCaptureVideoFrame(pos || 0);
   }
 
@@ -794,10 +909,24 @@
   });
 
   document.addEventListener('DOMContentLoaded', () => {
-    for (const id of ['editorTitle', 'editorNotes', 'editorTags', 'editorStatus']) {
+    for (const id of ['editorTitle', 'editorNotes', 'editorStatus']) {
       $(id)?.addEventListener('input', markDirty);
     }
     $('editorFavorite')?.addEventListener('change', markDirty);
+    $('editorProject')?.addEventListener('change', markDirty);
+    $('editorTagAdd')?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ',') return;
+      event.preventDefault();
+      const tag = $('editorTagAdd').value.trim().replace(/,$/, '');
+      $('editorTagAdd').value = '';
+      if (!tag || recordingTags().some((item) => item.toLowerCase() === tag.toLowerCase())) return;
+      renderTagChips([...recordingTags(), tag]);
+      markDirty();
+    });
+    $('editorCopyId')?.addEventListener('click', () => {
+      if (window.sketchPlayer?.recording?.id) window.sketchPlayer.copyId();
+      else if (recording?.id) window.sketchPlayer?.copyId?.();
+    });
     $('editorBack')?.addEventListener('click', async () => {
       try {
         await flushAll();

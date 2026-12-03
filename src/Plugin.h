@@ -1,6 +1,7 @@
 #pragma once
 #include "Brand.h"
 #include "Features.h"
+#include "HostProject.h"
 #include "License.h"
 #include "MarkerEdits.h"
 #include "Preview.h"
@@ -84,7 +85,16 @@ class Tape final : public juce::AudioProcessor {
     sketch::Preview preview;
     std::recursive_mutex controls;
     sketch::Settings settings;
-    std::string hostName;
+    std::string hostName, hostProject;
+    // Set when the user edits the project field. An empty label then stays empty
+    // instead of following the Logic project again. Legacy state with a saved label
+    // is treated as an override.
+    bool sessionLabelOverridden = false;
+    std::string activeProjectName() const {
+        if (sessionLabelOverridden || !settings.sessionLabel.empty())
+            return settings.sessionLabel;
+        return hostProject;
+    }
     sketch::Path selected;
     sketch::Range range;
     sketch::Frame pin = -1;

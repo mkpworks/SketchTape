@@ -242,9 +242,12 @@ void Storage::append(const float *input, int count, Timing t, bool gap) {
         if (count > 0 && t.clockNs && (lastClockFrame < 0 || gap || t.hostClock != previous.hostClock ||
                                       frames - lastClockFrame >= spec.rate || clockJump)) {
             // The prior block end bounds the unmapped pause. Host timestamps are Mach uptime nanoseconds.
-            check(fprintf(clock, "%lld %llu %d %d %llu\n", (long long)frames,
-                          (unsigned long long)t.clockNs, t.hostClock, gap || clockJump || t.hostClock != previous.hostClock || lastClockFrame < 0,
-                          (unsigned long long)previousClockEnd) > 0, "Clock map write failed");
+            check(fprintf(clock, "%lld %llu %d %d %llu %llu\n", (long long)frames,
+                          (unsigned long long)t.clockNs, t.hostClock,
+                          gap || clockJump || t.hostClock != previous.hostClock || lastClockFrame < 0,
+                          (unsigned long long)previousClockEnd, (unsigned long long)t.wallNs) > 0,
+                  "Clock map write failed");
+            flush(clock);
             lastClockFrame = frames;
         }
         if (count > 0 && t.clockNs)

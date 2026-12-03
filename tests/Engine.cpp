@@ -1,5 +1,7 @@
 #include "Preview.h"
 #include "Storage.h"
+#include "MarkerEdits.h"
+#include "VideoClock.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <fstream>
 #include <iostream>
@@ -399,6 +401,56 @@ void measureSelection() {
     require(nearestMeasures(tmp.root / "missing", 1000, 4000, {700}).front().frame == -1,
             "time fallback for tapes with no journal");
 }
+void resumeMarks() {
+    Temp tmp;
+    auto s = spec(tmp);
+    s.rate = 1000;
+    s.channels = 1;
+    float samples[128]{};
+    const float *in[] = {samples};
+    Timing timing;
+    timing.playing = true;
+    timing.wallNs = 1700000000000000000ull;
+    {
+        Recorder rec;
+        require(rec.start(s), "arm after pause");
+        rec.process(in, 1, 128, timing, false);
+        rec.setPaused(true);
+        rec.process(in, 1, 128, timing, false);
+        rec.setPaused(false);
+        timing.wallNs += 600000000000ull;
+        rec.process(in, 1, 128, timing, false);
+        rec.interrupt();
+        timing.wallNs += 1000000000ull;
+        rec.process(in, 1, 128, timing, false);
+        rec.stop();
+        require(namedMarkers(rec.folder()).empty(), "pause and resume do not drop start markers");
+        const auto info = inspect(rec.folder());
+        const auto origin = wallTimeAt(rec.folder(), 0, info.rate, info.createdUTC);
+        const auto resumed = wallTimeAt(rec.folder(), 128, info.rate, info.createdUTC);
+        const auto inside = wallTimeAt(rec.folder(), 64, info.rate, info.createdUTC);
+        require(origin && resumed && inside && *resumed - *origin > 500 &&
+                    std::abs(*inside - *origin - 0.064) < 0.02,
+                "time of day follows capture and jumps across a pause");
+    }
+    {
+        s.follow = true;
+        Recorder follow;
+        require(follow.start(s), "arm follow after stop");
+        timing.playing = false;
+        follow.process(in, 1, 64, timing, false);
+        timing.playing = true;
+        follow.process(in, 1, 64, timing, false);
+        timing.playing = false;
+        follow.process(in, 1, 64, timing, false);
+        timing.playing = true;
+        follow.process(in, 1, 64, timing, false);
+        follow.stop();
+        require(namedMarkers(follow.folder()).empty(),
+                "follow transport does not drop start markers after the first run");
+    }
+    std::cout << "PASS pause resume timing without start-recording markers\n";
+}
 int main(int argc, char **argv) {
     try {
         if (argc > 1)
@@ -408,6 +460,7 @@ int main(int argc, char **argv) {
             snapshot();
             measureSelection();
             timestampFallback();
+            resumeMarks();
         }
         return 0;
     } catch (const std::exception &e) {

@@ -51,8 +51,10 @@ void save(const Path &path, NSDictionary *doc) {
     check(data && [data writeToFile:str(filename(path).string()) atomically:YES], "Marker history could not be saved");
 }
 Marker decode(NSString *k, NSDictionary *m) {
-    return {size_t(k.longLongValue), [m[@"frame"] longLongValue], utf(m[@"name"]), utf(m[@"uuid"]),
-            utf(m[@"notes"]), utf(m[@"colour"])};
+    Marker marker{size_t(k.longLongValue), [m[@"frame"] longLongValue], utf(m[@"name"]), utf(m[@"uuid"]),
+                  utf(m[@"notes"]), utf(m[@"colour"])};
+    marker.kind = utf(m[@"kind"]);
+    return marker;
 }
 NSDictionary *legacyObject(const Path &path, size_t id) {
     for (const auto &m : legacyMarkers(path, 0, SIZE_MAX))
@@ -102,8 +104,11 @@ std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
         for (NSString *k in items) {
             NSDictionary *m = items[k];
             // Older tapes may contain scheduled entries. Only resolved entries are playable.
-            if (k.longLongValue >= newMarkerBase && ![m[@"deleted"] boolValue] && [m[@"state"] intValue] == 0)
-                result.push_back(decode(k, m));
+            if (k.longLongValue >= newMarkerBase && ![m[@"deleted"] boolValue] && [m[@"state"] intValue] == 0) {
+                auto marker = decode(k, m);
+                if (!isStartMarker(marker))
+                    result.push_back(std::move(marker));
+            }
         }
         std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.id > b.id; });
         if (result.size() <= skip || count > result.size() - skip) {
@@ -112,6 +117,8 @@ std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
                     if ([item[@"deleted"] boolValue]) continue;
                     m = decode(key(m.id), item);
                 }
+                if (isStartMarker(m))
+                    continue;
                 if (m.uuid.empty()) m.uuid = std::to_string(m.id);
                 result.push_back(std::move(m));
                 if (result.size() > skip && result.size() - skip >= count) break;
@@ -123,7 +130,9 @@ std::vector<Marker> namedMarkers(const Path &path, size_t skip, size_t count) {
     }
 }
 
-std::optional<Frame> createMarker(const Path &path, Frame position, Frame available) {
+std::optional<Frame> createMarker(const Path &path, Frame position, Frame available, const std::string &name,
+                                  const std::string &kind) {
+    (void)kind; // Start-recording markers are retired. New markers are always ordinary marks.
     if (available <= 0) return {};
     @autoreleasepool {
         Lock lock(path);
@@ -135,9 +144,12 @@ std::optional<Frame> createMarker(const Path &path, Frame position, Frame availa
         check(id > newMarkerBase && id < newMarkerBase * 2, "Marker ID limit reached");
         doc[@"next"] = @(id);
         const auto tape = inspect(path);
+        NSString *markerName = name.empty() ? key(id - newMarkerBase) : nameValue(name, id - newMarkerBase);
         edit(doc, @"items", key(id),
-             @{@"uuid": str(uuid()), @"session": str(tape.id), @"name": key(id - newMarkerBase),
-               @"frame": @(frame), @"created": stamp(), @"state": @0, @"action": @"mark_now"});
+             @{@"uuid": str(uuid()), @"session": str(tape.id), @"name": markerName,
+               @"kind": @"", @"colour": @"",
+               @"frame": @(frame), @"created": stamp(), @"state": @0,
+               @"action": @"mark_now"});
         save(path, doc);
         return frame;
     }

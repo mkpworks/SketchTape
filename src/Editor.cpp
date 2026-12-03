@@ -1,8 +1,10 @@
 #include "Brand.h"
+#include "HostProject.h"
 #include "Library.h"
 #include "License.h"
 #include "Media.h"
 #include "Playback.h"
+#include "RecordingId.h"
 #include "RecordingState.h"
 #include "Theme.h"
 #include "TransportControls.h"
@@ -11,6 +13,7 @@
 #include "VideoClock.h"
 #include "WorkspaceHost.h"
 #include <juce_gui_extra/juce_gui_extra.h>
+#include <cmath>
 #include <cstdio>
 #include <future>
 #include <thread>
@@ -90,6 +93,48 @@ String overviewTime(double seconds) {
         return clockTime(milliseconds, 1000);
     return timelineTime(milliseconds, 1000, 3).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
 }
+String formatTimeOfDay(double unixSeconds) {
+    if (!std::isfinite(unixSeconds))
+        return {};
+    const Time when(std::llround(unixSeconds * 1000.0));
+    auto clock = when.formatted("%l:%M:%S %p").trimStart();
+    const Time now = Time::getCurrentTime();
+    if (when.getYear() != now.getYear() || when.getMonth() != now.getMonth() ||
+        when.getDayOfMonth() != now.getDayOfMonth())
+        return when.formatted("%b ") + String(when.getDayOfMonth()) + ", " + clock;
+    return clock;
+}
+class ClockReadout final : public Component, public SettableTooltipClient {
+  public:
+    void setReadout(const String &running, const String &captured) {
+        if (running == runningTime && captured == capturedTime)
+            return;
+        runningTime = running;
+        capturedTime = captured;
+        const auto spoken = captured.isEmpty() ? running : running + ", " + captured;
+        setTitle(spoken);
+        setDescription(spoken);
+        setTooltip(captured.isEmpty() ? "Running time"
+                                      : "Running time " + running + "\nCaptured at " + captured);
+        repaint();
+    }
+    void paint(Graphics &g) override {
+        auto area = getLocalBounds().toFloat().reduced(0.f, getHeight() * 0.04f);
+        const bool split = capturedTime.isNotEmpty();
+        auto top = area.removeFromTop(split ? area.getHeight() * 0.56f : area.getHeight());
+        g.setColour(ink);
+        g.setFont(FontOptions(Font::getDefaultMonospacedFontName(), std::max(1.f, top.getHeight() * 0.78f), Font::bold));
+        g.drawFittedText(runningTime, top.toNearestInt(), Justification::centredRight, 1);
+        if (!split)
+            return;
+        g.setColour(muted);
+        g.setFont(FontOptions(Font::getDefaultMonospacedFontName(), std::max(1.f, area.getHeight() * 0.72f), Font::plain));
+        g.drawFittedText(capturedTime, area.toNearestInt(), Justification::centredRight, 1);
+    }
+
+  private:
+    String runningTime, capturedTime;
+};
 String measureLabel(MeasurePoint point) {
     return point.approximateNumber == INT64_MIN ? "Measure start"
                                                 : "Measure ~" + String(point.approximateNumber);
@@ -339,15 +384,28 @@ class Wave : public Component, public TooltipClient, private Timer {
                 return &id;
         return nullptr;
     }
+    String capturedClock(Frame frame) const {
+        if (tape.selected.empty() || !(info.rate > 0) || frame < 0)
+            return {};
+        if (const auto captured = wallTimeAt(tape.selected, frame, info.rate, info.createdUTC))
+            return formatTimeOfDay(*captured);
+        return {};
+    }
+    String markerTip(const Marker &marker) const {
+        auto text = String(marker.name) + "\n" + timelineTime(marker.frame, info.rate);
+        if (const auto captured = capturedClock(marker.frame); captured.isNotEmpty())
+            text += "\n" + captured;
+        return text + "\nClick to jump; right-click for options";
+    }
     String getTooltip() override {
         auto mouse = getMouseXYRelative();
         if (snapshotAt(mouse)) return "View screenshot and capture context";
         if (const auto index = markerAt(mouse); index >= 0)
-            return String(visibleMarks[size_t(index)].name) + String::fromUTF8(" — click to jump; right-click for options");
+            return markerTip(visibleMarks[size_t(index)]);
         if (info.rate <= 0 || !getLocalBounds().contains(mouse))
             return {};
-        if (overviewMarkerAt(mouse))
-            return "Click to jump to marker; right-click for options";
+        if (const auto *overviewMarker = overviewMarkerAt(mouse))
+            return markerTip(*overviewMarker);
         if (mouse.y >= overviewTop())
             return "Drag the middle to move the view. Drag either edge to resize it.";
         if (info.frames > 0 && inPanBand(mouse.y))
@@ -371,6 +429,8 @@ class Wave : public Component, public TooltipClient, private Timer {
         detailPath = tape.selected;
         auto host = projectFrames(tape.selected, info.rate, {position}).front();
         pointDetails = "Tape " + timelineTime(position, info.rate, 3) + "  |  sample " + String(position);
+        if (const auto captured = capturedClock(position); captured.isNotEmpty())
+            pointDetails += "\n" + captured;
         if (host != INT64_MIN)
             pointDetails += "\nLogic " + timelineTime(host, info.rate, 3) + "  |  sample " + String(host);
         return withHint(pointDetails);
@@ -494,11 +554,16 @@ class Wave : public Component, public TooltipClient, private Timer {
             }
             for (size_t i = 0; i < positions.size(); ++i) {
                 auto f = positions[i];
-                if (!ticks.empty() && x(f) < x(ticks.back().frame) + getWidth() * 0.09f)
+                if (!ticks.empty() && x(f) < x(ticks.back().frame) + getWidth() * 0.17f)
                     continue;
                 auto time = timelineTime(f, info.rate);
+                auto captured = capturedClock(f);
                 bool measure = measures[i].frame >= 0;
-                ticks.push_back({f, measure ? measureLabel(measures[i]) : time, measure ? time : String()});
+                if (measure)
+                    ticks.push_back({f, measureLabel(measures[i]),
+                                     captured.isNotEmpty() ? time + "  " + captured : time});
+                else
+                    ticks.push_back({f, time, captured});
             }
         }
         if (newOverview)
@@ -613,13 +678,30 @@ class Wave : public Component, public TooltipClient, private Timer {
             const double seconds = spacing * tick;
             const int x = std::min(getWidth() - 1, roundToInt(seconds * getWidth() / duration));
             const auto label = overviewTime(seconds);
-            const int width = std::min(getWidth(), GlyphArrangement::getStringWidthInt(font, label) + 4);
-            g.setColour(muted.withAlpha(.65f));
+            const auto captured = capturedClock(Frame(std::llround(seconds * info.rate)));
             const int stem = std::max(2, overviewRulerHeight() / 3);
+            const int textTop = top + stem;
+            const int textHeight = std::max(1, overviewRulerHeight() - stem);
+            g.setColour(muted.withAlpha(.65f));
             g.drawVerticalLine(x, float(top), float(top + stem));
             g.setColour(muted);
-            g.drawText(label, jlimit(0, getWidth() - width, x - width / 2), top + stem,
-                       width, std::max(1, overviewRulerHeight() - stem), Justification::centred);
+            if (captured.isNotEmpty() && textHeight >= 16) {
+                const Font clockFont{FontOptions(Font::getDefaultMonospacedFontName(), textHeight * 0.38f, Font::plain)};
+                const int runningWidth = std::min(getWidth(), GlyphArrangement::getStringWidthInt(font, label) + 4);
+                const int clockWidth = std::min(getWidth(), GlyphArrangement::getStringWidthInt(clockFont, captured) + 4);
+                const int width = std::max(runningWidth, clockWidth);
+                const int left = jlimit(0, std::max(0, getWidth() - width), x - width / 2);
+                const int half = std::max(1, textHeight / 2);
+                g.setFont(font);
+                g.drawText(label, left, textTop, width, half, Justification::centred);
+                g.setFont(clockFont);
+                g.drawText(captured, left, textTop + half, width, std::max(1, textHeight - half), Justification::centred);
+            } else {
+                g.setFont(font);
+                const int width = std::min(getWidth(), GlyphArrangement::getStringWidthInt(font, label) + 4);
+                g.drawText(label, jlimit(0, getWidth() - width, x - width / 2), textTop, width, textHeight,
+                           Justification::centred);
+            }
         }
     }
     void paint(Graphics &g) override {
@@ -651,7 +733,7 @@ class Wave : public Component, public TooltipClient, private Timer {
             if (left + getWidth() * 0.08f > getWidth())
                 continue;
             g.setColour(ink);
-            const int labelW = std::max(1, roundToInt(getWidth() * 0.09f));
+            const int labelW = std::max(1, roundToInt(getWidth() * 0.17f));
             const int labelX = left + std::max(1, rulerHeight() / 8);
             g.setFont(FontOptions(rulerHeight() * 0.32f, Font::bold));
             g.drawText(tick.title, labelX, tick.time.isEmpty() ? rulerHeight() / 4 : 1, labelW, rulerHeight() / 2,
@@ -744,9 +826,10 @@ class Wave : public Component, public TooltipClient, private Timer {
             const float overviewX = float(head) * getWidth() / info.frames;
             g.fillRect(overviewX - 1.f, float(overviewTop()), 2.f, float(overviewWaveHeight()));
             if (getWidth() > 0) {
-                g.setColour(amber);
                 for (const auto &marker : overviewMarks)
                     if (marker.frame >= 0 && marker.frame <= info.frames) {
+                        g.setColour(marker.colour == "Mint" ? mint : marker.colour == "Blue" ? blue :
+                                    marker.colour == "Red" ? red : amber);
                         const int markH = std::max(2, overviewWaveHeight() / 2);
                         const int markW = std::max(2, overviewWaveHeight() / 8);
                         const int markY = overviewTop() + (overviewWaveHeight() - markH) / 2;
@@ -1167,18 +1250,30 @@ PropertiesFile::Options recordingPreferences() {
 class VideoIconButton final : public TextButton {
   public:
     VideoIconButton() : TextButton("Video") {
-        setTitle("Video capture");
-        setTooltip("Video capture settings");
+        setTitle("Start video capture");
+        setTooltip("Start video capture");
+    }
+    void setCapturing(bool value) {
+        if (capturing == value)
+            return;
+        capturing = value;
+        repaint();
     }
     void paintButton(Graphics &g, bool over, bool down) override {
         getLookAndFeel().drawButtonBackground(g, *this, findColour(buttonColourId), over, down);
         auto area = getLocalBounds().toFloat().reduced(getWidth() * 0.22f, getHeight() * 0.28f);
-        g.setColour(!isEnabled() ? muted.withAlpha(0.45f) : over || down ? mint : ink);
+        auto colour = capturing ? red : over || down ? mint : ink;
+        if (!isEnabled())
+            colour = muted.withAlpha(0.45f);
+        g.setColour(colour);
         g.fillRoundedRectangle(area.removeFromLeft(area.getWidth() * 0.72f), 2.f);
         juce::Path lens;
         lens.addTriangle(area.getX(), area.getCentreY(), area.getRight(), area.getY(), area.getRight(), area.getBottom());
         g.fillPath(lens);
     }
+
+  private:
+    bool capturing = false;
 };
 
 class VideoPicture final : public Component {
@@ -1217,163 +1312,6 @@ class VideoPicture final : public Component {
     std::vector<uint8_t> lastBytes;
 };
 
-class VideoSettingsPanel final : public Component {
-  public:
-    Label heading{"", "Video Capture"}, enableLabel{"", "Enable video capture"},
-        enableHelp{"", "Start and stop with audio recording"}, sourceLabel{"", "Capture source"},
-        rateLabel{"", "Frame rate"}, resolutionLabel{"", "Resolution"}, proBadge{"", "PRO"};
-    ToggleButton enable;
-    ComboBox source, rate, resolution, camera;
-    TextButton selectArea{"Select capture area..."}, copySettings{"Copy settings"}, close{"Done"};
-    std::function<void(VideoSetup)> onApply;
-    std::function<void()> onSelectArea;
-    std::function<void()> onClose;
-
-    VideoSettingsPanel() {
-        for (auto *c : std::initializer_list<Component *>{&heading, &enableLabel, &enableHelp, &sourceLabel, &rateLabel,
-                                                          &resolutionLabel, &proBadge, &enable, &source, &rate,
-                                                          &resolution, &camera, &selectArea, &copySettings, &close})
-            addAndMakeVisible(c);
-        heading.setFont(FontOptions(18.f, Font::bold));
-        proBadge.setJustificationType(Justification::centred);
-        proBadge.setColour(Label::backgroundColourId, Colour(0xff2d6cdf));
-        proBadge.setColour(Label::textColourId, Colours::white);
-        enableHelp.setColour(Label::textColourId, muted);
-        sourceLabel.setColour(Label::textColourId, muted);
-        rateLabel.setColour(Label::textColourId, muted);
-        resolutionLabel.setColour(Label::textColourId, muted);
-        source.addItem("Selected screen area", 1);
-        source.addItem("Camera", 2);
-        source.addItem("Screen and camera", 3);
-        for (int fps : {1, 2, 5, 10, 15, 30})
-            rate.addItem(String(fps) + " fps", fps);
-        resolution.addItem("480p", 480);
-        resolution.addItem("720p", 720);
-        resolution.addItem("1080p", 1080);
-        resolution.addItem("Original", 1);
-        enable.onClick = [this] { refreshVisibility(); };
-        source.onChange = [this] { refreshVisibility(); };
-        copySettings.onClick = [this] {
-            if (onApply)
-                onApply(currentSetup());
-            if (onClose)
-                onClose();
-        };
-        close.onClick = [this] {
-            if (onClose)
-                onClose();
-        };
-        selectArea.onClick = [this] {
-            if (onSelectArea)
-                onSelectArea();
-        };
-        setOpaque(true);
-    }
-
-    void setCameras(const std::vector<CameraInfo> &devices, const String &selected) {
-        camera.clear(dontSendNotification);
-        int index = 1;
-        int selectedId = 0;
-        for (const auto &device : devices) {
-            camera.addItem(String(device.name), index);
-            if (selected.isNotEmpty() && selected == String(device.id))
-                selectedId = index;
-            ++index;
-        }
-        if (camera.getNumItems() == 0)
-            camera.addItem("No camera found", 1);
-        camera.setSelectedId(selectedId > 0 ? selectedId : 1, dontSendNotification);
-        cameraDevices = devices;
-    }
-
-    void load(const VideoSetup &setup) {
-        enable.setToggleState(setup.enabled, dontSendNotification);
-        source.setSelectedId(int(setup.source) + 1, dontSendNotification);
-        const bool cameraOnly = setup.source == VideoSourceKind::Camera;
-        rate.setSelectedId(cameraOnly ? setup.cameraFps : setup.screenFps, dontSendNotification);
-        resolution.setSelectedId(setup.resolution > 0 ? setup.resolution : 1, dontSendNotification);
-        refreshVisibility();
-    }
-
-    VideoSetup currentSetup() const {
-        VideoSetup setup;
-        setup.enabled = enable.getToggleState();
-        setup.source = VideoSourceKind(jlimit(0, 2, source.getSelectedId() - 1));
-        const int fps = rate.getSelectedId() > 0 ? rate.getSelectedId() : 5;
-        if (setup.source == VideoSourceKind::Camera)
-            setup.cameraFps = fps;
-        else
-            setup.screenFps = fps;
-        if (setup.source == VideoSourceKind::ScreenAndCamera)
-            setup.cameraFps = std::max(setup.cameraFps, 30);
-        setup.resolution = resolution.getSelectedId() == 1 ? 0 : resolution.getSelectedId();
-        const int cameraIndex = camera.getSelectedItemIndex();
-        if (isPositiveAndBelow(cameraIndex, int(cameraDevices.size())))
-            setup.cameraDeviceId = cameraDevices[size_t(cameraIndex)].id;
-        return setup;
-    }
-
-    void paint(Graphics &g) override {
-        g.fillAll(Colour(0xcc0b1014));
-        auto card = cardBounds().toFloat();
-        g.setColour(panel);
-        g.fillRoundedRectangle(card, 14.f);
-        g.setColour(border);
-        g.drawRoundedRectangle(card, 14.f, 1.f);
-    }
-
-    void resized() override {
-        auto card = cardBounds();
-        const int pad = 18;
-        auto area = card.reduced(pad);
-        heading.setBounds(area.removeFromTop(28).removeFromLeft(area.getWidth() - 56));
-        proBadge.setBounds(card.getRight() - pad - 48, card.getY() + pad, 48, 24);
-        area.removeFromTop(8);
-        auto enableRow = area.removeFromTop(28);
-        enableLabel.setBounds(enableRow.removeFromLeft(enableRow.getWidth() - 36));
-        enable.setBounds(enableRow);
-        enableHelp.setBounds(area.removeFromTop(20));
-        area.removeFromTop(12);
-        sourceLabel.setBounds(area.removeFromTop(18));
-        source.setBounds(area.removeFromTop(32));
-        area.removeFromTop(8);
-        selectArea.setBounds(area.removeFromTop(32));
-        camera.setBounds(area.removeFromTop(32));
-        area.removeFromTop(12);
-        auto quality = area.removeFromTop(56);
-        auto left = quality.removeFromLeft(quality.getWidth() / 2).reduced(0, 0);
-        auto right = quality;
-        rateLabel.setBounds(left.removeFromTop(18));
-        rate.setBounds(left.removeFromTop(32).reduced(0, 0).withTrimmedRight(8));
-        resolutionLabel.setBounds(right.removeFromTop(18));
-        resolution.setBounds(right.removeFromTop(32).withTrimmedLeft(8));
-        auto actions = card.reduced(pad).removeFromBottom(36);
-        copySettings.setBounds(actions.removeFromRight(140));
-        actions.removeFromRight(8);
-        close.setBounds(actions.removeFromRight(80));
-        refreshVisibility();
-    }
-
-  private:
-    std::vector<CameraInfo> cameraDevices;
-    Rectangle<int> cardBounds() const {
-        return getLocalBounds().withSizeKeepingCentre(std::min(420, getWidth() - 40), std::min(420, getHeight() - 40));
-    }
-    void refreshVisibility() {
-        const bool on = enable.getToggleState();
-        const auto kind = VideoSourceKind(jlimit(0, 2, source.getSelectedId() - 1));
-        const bool screen = on && (kind == VideoSourceKind::Screen || kind == VideoSourceKind::ScreenAndCamera);
-        const bool cam = on && (kind == VideoSourceKind::Camera || kind == VideoSourceKind::ScreenAndCamera);
-        sourceLabel.setVisible(on);
-        source.setVisible(on);
-        rateLabel.setVisible(on);
-        rate.setVisible(on);
-        resolutionLabel.setVisible(on);
-        resolution.setVisible(on);
-        selectArea.setVisible(screen);
-        camera.setVisible(cam);
-    }
-};
 constexpr auto skipDeleteConfirmation = "skipRecordingDeleteConfirmation";
 
 class TrashButton final : public TextButton {
@@ -1421,7 +1359,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     static constexpr int deleteColumn = 5;
     struct Row {
         sketch::Path path;
-        String project, projectId, track, date, duration, title, size, format, tags;
+        String id, project, projectId, track, date, duration, title, size, format, tags;
         uint64_t bytes=0;
         double seconds = 0;
         Time created;
@@ -1432,6 +1370,8 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     String projectId;
     sketch::Path current;
     ToggleButton projectOnly{"Show only this project's files"};
+    TextEditor search;
+    TextButton chooseLibrary{"Choose library…"};
     TextButton projectButton{"Project..."}, libraryButton{"Open Library"}, imagesButton{"Images"};
     TableListBox table{"Stored Recordings", this};
     TextButton finder{"Open in Finder"}, preferences{"Settings"}, closeButton{"Back to Tape"};
@@ -1516,6 +1456,15 @@ class RecordingsTable final : public Component, private TableListBoxModel {
     RecordingsTable() {
         addAndMakeVisible(heading);
         addAndMakeVisible(projectOnly);
+        addAndMakeVisible(search);
+        addChildComponent(chooseLibrary);
+        search.setTextToShowWhenEmpty("Search recordings or paste an ID", muted);
+        search.setTitle("Search recordings");
+        search.onTextChange = [this] { filterRows(); };
+        chooseLibrary.onClick = [this] {
+            dismiss();
+            onSettings();
+        };
         addAndMakeVisible(projectButton);
         addAndMakeVisible(libraryButton);
         addAndMakeVisible(imagesButton);
@@ -1635,6 +1584,7 @@ class RecordingsTable final : public Component, private TableListBoxModel {
                 row.bytes=std::filesystem::file_size(media);
                 row.size=File::descriptionOfSizeInBytes(int64(row.bytes));
                 const auto info = inspect(path);
+                row.id = String(info.id);
                 if (info.rate > 0) {
                     row.seconds = double(info.frames) / info.rate;
                     row.duration = clockTime(info.frames, info.rate);
@@ -1667,10 +1617,30 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         table.grabKeyboardFocus();
     }
     void filterRows() {
+        const auto query = search.getText().trim();
+        const auto idQuery = String(sketch::recordingIdFromQuery(query.toStdString()));
         rows.clear();
-        for (const auto &row : allRows)
-            if (!projectOnly.getToggleState() || row.projectId == projectId)
-                rows.push_back(row);
+        for (const auto &row : allRows) {
+            if (projectOnly.getToggleState() && row.projectId != projectId && idQuery.isEmpty())
+                continue;
+            if (idQuery.isNotEmpty()) {
+                if (row.id.equalsIgnoreCase(idQuery))
+                    rows.push_back(row);
+                continue;
+            }
+            if (query.isNotEmpty()) {
+                const auto hay = (row.title + " " + row.project + " " + row.track + " " + row.tags).toLowerCase();
+                if (!hay.contains(query.toLowerCase()))
+                    continue;
+            }
+            rows.push_back(row);
+        }
+        const bool missingId = idQuery.isNotEmpty() && rows.empty();
+        chooseLibrary.setVisible(missingId);
+        if (missingId)
+            showError("Recording not found in this library");
+        else if (error.getText() == "Recording not found in this library")
+            showError({});
         refreshRows();
     }
     void dismiss() {
@@ -1724,6 +1694,9 @@ class RecordingsTable final : public Component, private TableListBoxModel {
         };
         column.items.add(band(actions));
         column.items.add(band(scope));
+        column.items.add(FlexItem(search).withFlex(0.f, 0.f, rowH * 0.8f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        if (chooseLibrary.isVisible())
+            column.items.add(FlexItem(chooseLibrary).withFlex(0.f, 0.f, rowH * 0.7f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
         if (error.isVisible())
             column.items.add(FlexItem(error).withFlex(0.f, 0.f, rowH * 0.7f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
         column.items.add(FlexItem(table).withFlex(1.f));
@@ -1759,17 +1732,17 @@ class Editor final : public AudioProcessorEditor, private Timer {
     TextButton follow{"Follow Transport"}, settingsButton{"Settings"}, markersButton{"Markers"};
     VideoIconButton videoButton;
     VideoPicture videoPicture;
-    VideoSettingsPanel videoPanel;
     Label videoStatus;
     std::unique_ptr<AlertWindow> markerDialog;
     std::unique_ptr<AlertWindow> saveDialog;
     ToggleButton dontAskAgain{"Don't ask me again"};
     std::unique_ptr<AlertWindow> deleteDialog;
     SettingsPage settingsPage;
-    Label videoSettingsTitle, videoEnableHelp;
+    Label videoSettingsTitle, videoEnableHelp, videoSourceCaption, videoRateCaption, videoResolutionCaption,
+        videoCameraCaption;
     ToggleButton videoEnable{"Enable video capture"};
     ComboBox videoSource, videoRate, videoResolution, videoCamera;
-    TextButton videoSelectArea{"Select capture area..."}, videoApplySettings{"Copy settings"};
+    TextButton videoSelectArea{"Select capture area..."};
     Frame lastVideoPreviewFrame = -1;
     sketch::Path videoPackageTape;
     bool videoPackageKnown = false;
@@ -1800,7 +1773,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
     SketchWorkspaceHandle workspace = nullptr;
     TooltipWindow tooltips{this};
     TextEditor label, session, maximumLength;
-    Label title, state, time, track, detail, storageStatus;
+    Label title, state, track, detail, storageStatus, projectCaption, trackCaption;
+    ClockReadout time;
     Label storageTitle, storageHelp, storageLowCaption, storageCriticalCaption, storageReserveCaption,
         storageUnavailable;
     TextEditor storageLow, storageCritical, storageReserve;
@@ -1834,7 +1808,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         workspaceComponent.setVisible(false);
         for (auto *c : getChildren())
             if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
-                c != &settingsPage && c != &recordings && c != &workspaceComponent && c != &videoPanel)
+                c != &settingsPage && c != &recordings && c != &workspaceComponent)
                 c->setVisible(!settingsOpen);
         update();
         resized();
@@ -1858,13 +1832,82 @@ class Editor final : public AudioProcessorEditor, private Timer {
         t.captureDisplay = setup.displayId;
         t.syncVideoCapture();
     }
-    void openVideoPanel() {
+    bool startVideoOnCurrentTake() {
+        sketch::Path tape;
+        double rate = 0;
+        {
+            std::lock_guard lock(t.controls);
+            if (!t.recorder.busy())
+                return false;
+            tape = t.recorder.folder();
+            rate = t.settings.rate;
+        }
+        std::string id;
+        try {
+            id = inspect(tape).id;
+        } catch (...) {
+        }
+        return t.videoCapture.start(tape, id, rate);
+    }
+    void toggleVideoCapture() {
         if (!videoFeatureOn())
             return;
-        videoPanel.setCameras(t.videoCapture.cameras(), String(t.videoSetup.cameraDeviceId));
-        videoPanel.load(t.videoSetup);
-        videoPanel.setVisible(true);
-        videoPanel.toFront(true);
+        const auto status = t.videoCapture.status();
+        if (status == VideoCaptureStatus::Finalizing)
+            return;
+        if (status == VideoCaptureStatus::Recording) {
+            t.videoCapture.stop();
+            update();
+            return;
+        }
+        bool takeOpen = false;
+        {
+            std::lock_guard lock(t.controls);
+            t.videoSetup.enabled = true;
+            t.syncVideoCapture();
+            takeOpen = t.recorder.busy();
+        }
+        bool started = false;
+        if (takeOpen) {
+            started = startVideoOnCurrentTake();
+        } else {
+            t.toggleCapture();
+            const auto videoStatus = t.videoCapture.status();
+            started = t.recorder.busy() && videoStatus != VideoCaptureStatus::Attention &&
+                      videoStatus != VideoCaptureStatus::Off;
+        }
+        if (!started) {
+            const auto attention = t.videoCapture.attention();
+            message = attention.empty() ? String(t.recorder.error()) : String(attention);
+            if (message.isEmpty())
+                message = "Video capture didn't start";
+        }
+        if (settingsOpen)
+            syncSettingsVideoControls();
+        update();
+    }
+    void commitVideoSettings() {
+        if (!videoFeatureOn())
+            return;
+        VideoSetup setup = t.videoSetup;
+        setup.enabled = videoEnable.getToggleState();
+        setup.source = VideoSourceKind(jlimit(0, 2, videoSource.getSelectedId() - 1));
+        const int fps = videoRate.getSelectedId() > 0 ? videoRate.getSelectedId() : 5;
+        if (setup.source == VideoSourceKind::Camera)
+            setup.cameraFps = fps;
+        else
+            setup.screenFps = fps;
+        if (setup.source == VideoSourceKind::ScreenAndCamera)
+            setup.cameraFps = std::max(t.videoSetup.cameraFps, 30);
+        setup.resolution = videoResolution.getSelectedId() == 1 ? 0 : videoResolution.getSelectedId();
+        const auto devices = t.videoCapture.cameras();
+        const int cameraIndex = videoCamera.getSelectedItemIndex();
+        if (isPositiveAndBelow(cameraIndex, int(devices.size())))
+            setup.cameraDeviceId = devices[size_t(cameraIndex)].id;
+        const bool stopNow = !setup.enabled && t.videoCapture.status() == VideoCaptureStatus::Recording;
+        applyVideoSetup(setup);
+        if (stopNow)
+            t.videoCapture.stop();
     }
     bool tapeHasVideoPackage(const sketch::Path &tape) {
         if (tape.empty()) {
@@ -1928,7 +1971,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoResolution.setVisible(entitled);
         videoCamera.setVisible(entitled);
         videoSelectArea.setVisible(entitled);
-        videoApplySettings.setVisible(entitled);
+        videoSourceCaption.setVisible(entitled);
+        videoRateCaption.setVisible(entitled);
+        videoResolutionCaption.setVisible(entitled);
+        videoCameraCaption.setVisible(entitled);
         if (!entitled)
             return;
         videoEnable.setToggleState(t.videoSetup.enabled, dontSendNotification);
@@ -1949,11 +1995,17 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoCamera.setSelectedId(selected, dontSendNotification);
         const bool on = videoEnable.getToggleState();
         const auto kind = VideoSourceKind(jlimit(0, 2, videoSource.getSelectedId() - 1));
-        videoSelectArea.setVisible(on && (kind == VideoSourceKind::Screen || kind == VideoSourceKind::ScreenAndCamera));
-        videoCamera.setVisible(on && (kind == VideoSourceKind::Camera || kind == VideoSourceKind::ScreenAndCamera));
+        const bool screen = on && (kind == VideoSourceKind::Screen || kind == VideoSourceKind::ScreenAndCamera);
+        const bool camera = on && (kind == VideoSourceKind::Camera || kind == VideoSourceKind::ScreenAndCamera);
+        videoSelectArea.setVisible(screen);
+        videoCamera.setVisible(camera);
+        videoCameraCaption.setVisible(camera);
         videoSource.setVisible(on);
+        videoSourceCaption.setVisible(on);
         videoRate.setVisible(on);
+        videoRateCaption.setVisible(on);
         videoResolution.setVisible(on);
+        videoResolutionCaption.setVisible(on);
     }
     static char *workspaceActionThunk(void *context, const char *action, const char *argumentsJSON, char **errorOut) {
         auto *self = static_cast<Editor *>(context);
@@ -1963,26 +2015,43 @@ class Editor final : public AudioProcessorEditor, private Timer {
         const String name(action ? action : "");
         var args = JSON::parse(String(argumentsJSON ? argumentsJSON : "{}"));
         try {
-            if (name == "play" || name == "pause" || name == "seek") {
+            if (name == "play" || name == "pause" || name == "seek" || name == "stop" || name == "poll" ||
+                name == "loop") {
                 if (t.recordingEngaged()) {
                     if (errorOut) *errorOut = strdup("Playback is unavailable while recording");
                     return nullptr;
                 }
                 std::lock_guard lock(t.controls);
-                if (name == "seek") {
+                const double rate = wave.info.rate > 0 ? wave.info.rate : t.settings.rate;
+                if (name == "loop") {
+                    t.preview.loop = bool(args.getProperty("enabled", false));
+                } else if (name == "stop") {
+                    t.preview.stop();
+                    t.preview.position = 0;
+                } else if (name == "seek" || (name == "play" && args.hasProperty("seconds"))) {
                     const double seconds = args.getProperty("seconds", 0.0);
-                    const double rate = wave.info.rate > 0 ? wave.info.rate : t.settings.rate;
                     seekTo(Frame(seconds * rate));
-                } else if (name == "play") {
+                }
+                if (name == "play") {
                     if (t.preview.playing.load() && t.preview.paused.load())
                         t.preview.paused = false;
-                    else if (!t.preview.playing.load() && !loaded.empty())
-                        cueTape(0);
+                    else if (!t.preview.playing.load() && !loaded.empty()) {
+                        const auto start =
+                            args.hasProperty("seconds") ? t.preview.position.load() : t.playhead();
+                        audition(start < 0 ? 0 : start);
+                    }
                 } else if (name == "pause") {
                     if (t.preview.playing.load())
                         t.preview.paused = true;
                 }
-                return strdup("{\"ok\":true}");
+                const auto frame = t.preview.position.load();
+                DynamicObject::Ptr state = new DynamicObject();
+                state->setProperty("position", frame < 0 || rate <= 0 ? 0.0 : double(frame) / rate);
+                state->setProperty("duration", rate > 0 ? double(wave.info.frames) / rate : 0.0);
+                state->setProperty("playing", t.preview.playing.load() && !t.preview.paused.load());
+                state->setProperty("loop", t.preview.loop.load());
+                const auto json = JSON::toString(var(state.get()));
+                return strdup(json.toRawUTF8());
             }
             if (name == "openInLibrary") {
                 if (workspace) sketch_workspace_flush(workspace);
@@ -2032,7 +2101,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             std::lock_guard lock(t.controls);
             root = String(t.settings.root.string());
             project = String(t.settings.projectId);
-            projectName = String(t.settings.sessionLabel);
+            projectName = String(t.activeProjectName());
         }
         URL url("sketchtape-library://open");
         url = url.withParameter("root", root)
@@ -2201,7 +2270,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             return;
         target = std::clamp(target, Frame{0}, frames - 1);
         if (t.preview.playing && !t.preview.paused) {
-            const auto cue = playbackCue(target, selection(), frames, t.preview.loop, wave.info.rate);
+            const auto cue = playbackCue(target, t.range, frames, t.preview.loop, true);
             if (cue.range.end <= cue.range.first)
                 return;
             t.preview.play(t.selected, wave.info, cue.range, cue.start);
@@ -2211,22 +2280,19 @@ class Editor final : public AudioProcessorEditor, private Timer {
         }
         wave.refresh();
     }
-    // A point left by a click is not a selection. Playing must not pull this
-    // destination back to that point when the preview loop is on.
+    // A point left by a click is not a selection. Return-to-start lands on the
+    // first sample of a real selection, or the start of the recording.
     void returnToStart() {
         std::lock_guard lock(t.controls);
         const Frame frames = wave.info.frames;
         if (frames <= 0)
             return;
-        const bool selected = t.range.end > t.range.first;
         const Frame target = returnToStartFrame(t.range, frames);
         if (t.preview.playing && !t.preview.paused) {
-            const auto cue = playbackCue(target, selected ? t.range : sketch::Range{}, frames, t.preview.loop,
-                                         wave.info.rate);
+            const auto cue = playbackCue(target, t.range, frames, t.preview.loop, true);
             if (cue.range.end <= cue.range.first)
                 return;
-            const Frame start = target >= cue.range.first && target < cue.range.end ? target : cue.range.first;
-            t.preview.play(t.selected, wave.info, cue.range, start);
+            t.preview.play(t.selected, wave.info, cue.range, cue.start);
         } else {
             t.preview.stop();
             t.preview.position = target;
@@ -2257,14 +2323,14 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 return false;
         if (!previewRatesMatch(t.getSampleRate(), wave.info.rate))
             return false;
-        const auto cue = playTransportCue(preferred, wave.info.frames);
+        const auto cue = playbackCue(preferred, t.range, wave.info.frames, t.preview.loop.load());
         if (cue.range.end <= cue.range.first)
             return false;
         t.preview.play(t.selected, wave.info, cue.range, cue.start);
         return t.preview.playing.load() && !t.preview.readFailed.load();
     }
-    // Play the sample under the playhead. If that frame is off the recording, measure once
-    // and try the beginning. No idle retry loop — work happens only on this click.
+    // Start from stopped using the single playback cue. A checked loop begins at
+    // the selection start or the first sample. Loop off begins under the playhead.
     void startPlayheadPlayback(bool keepPause) {
         const bool paused = keepPause && t.preview.paused.load() && t.preview.playing.load();
         const Frame head = t.playhead();
@@ -2272,10 +2338,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (!started) {
             measureTape();
             started = audition(head);
-        }
-        if (!started) {
-            measureTape();
-            started = audition(0);
         }
         if (started && paused)
             t.preview.paused = true;
@@ -2307,17 +2369,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 t.preview.stop();
                 t.preview.position = frames;
             } else {
-                const auto cue = playbackCue(target, selection(), frames, looping, wave.info.rate);
+                const auto cue = playbackCue(target, t.range, frames, looping, true);
                 if (cue.range.end > cue.range.first)
                     t.preview.play(t.selected, wave.info, cue.range, cue.start);
             }
         } else {
-            const auto chosen = selection();
-            const bool outsideLoop = looping && (target < chosen.first || target >= chosen.end);
             t.preview.stop();
             t.preview.position = target;
-            if (playing && paused && !outsideLoop) {
-                const auto cue = playbackCue(target, chosen, frames, looping, wave.info.rate);
+            if (playing && paused) {
+                const auto cue = playbackCue(target, t.range, frames, looping, true);
                 if (cue.range.end > cue.range.first && target >= cue.range.first && target < cue.range.end) {
                     t.preview.play(t.selected, wave.info, cue.range, target);
                     t.preview.paused = true;
@@ -2451,8 +2511,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         const auto source = loaded;
         PopupMenu menu;
         for (const auto &marker : wave.visibleMarks)
-            menu.addSubMenu(String(marker.name) + String::fromUTF8("  ·  ") + timelineTime(marker.frame, wave.info.rate),
-                            markerActions(marker, source));
+            menu.addSubMenu(markerCaption(marker), markerActions(marker, source));
         if (wave.visibleMarks.empty()) menu.addItem("No markers", false, false, nullptr);
         menu.addSeparator();
         menu.addItem(1001, "Newer markers", page > 0);
@@ -2489,13 +2548,34 @@ class Editor final : public AudioProcessorEditor, private Timer {
         (addAndMakeVisible(controls), ...);
     }
     void invalidate() { wave.editMode(); }
-    bool saveDeletePreference(bool skip) {
+    String capturedAt(Frame frame) const {
+        const double rate = wave.info.rate > 0 ? wave.info.rate : t.settings.rate;
+        if (loaded.empty() || !(rate > 0) || frame < 0)
+            return {};
+        if (const auto captured = wallTimeAt(loaded, frame, rate, wave.info.createdUTC))
+            return formatTimeOfDay(*captured);
+        return {};
+    }
+    String markerCaption(const Marker &marker) const {
+        auto text = String(marker.name) + String::fromUTF8("  ·  ") + timelineTime(marker.frame, wave.info.rate);
+        if (const auto captured = capturedAt(marker.frame); captured.isNotEmpty())
+            text += String::fromUTF8("  ·  ") + captured;
+        return text;
+    }
+    bool saveRecordingPreference(const String &key, bool value) {
         PropertiesFile preferences(recordingPreferences());
-        preferences.setValue(skipDeleteConfirmation, skip);
+        preferences.setValue(key, value);
         if (preferences.saveIfNeeded())
             return true;
-        message = "Could not save the recording deletion preference.";
+        message = "Could not save the setting.";
         return false;
+    }
+    bool saveDeletePreference(bool skip) {
+        if (!saveRecordingPreference(skipDeleteConfirmation, skip)) {
+            message = "Could not save the recording deletion preference.";
+            return false;
+        }
+        return true;
     }
     void deleteRecording(const sketch::Path &path, bool skipNextTime = false) {
         std::lock_guard lock(t.controls);
@@ -2555,8 +2635,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
     }
     void markNow() {
         try {
-            if (const auto frame = t.addMarker())
+            if (const auto frame = t.addMarker()) {
                 message = "Marker saved at " + timelineTime(*frame, wave.info.rate > 0 ? wave.info.rate : t.settings.rate, 3);
+                if (const auto captured = capturedAt(*frame); captured.isNotEmpty())
+                    message += String::fromUTF8("  ·  ") + captured;
+            }
         } catch (const std::exception &e) { message = e.what(); }
         update();
     }
@@ -2768,6 +2851,9 @@ class Editor final : public AudioProcessorEditor, private Timer {
             bool &flag;
             ~RefreshGuard() { flag = false; }
         } guard{refreshing};
+        // Resolve Logic's project before taking the plug-in lock. The lookup reads Logic's
+        // open files and must not stall the audio thread.
+        const auto logicProject = logicProjectName(getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr);
         std::lock_guard lock(t.controls);
         if (seenMarkerRevision != t.markerRevision) {
             seenMarkerRevision = t.markerRevision;
@@ -2873,8 +2959,15 @@ class Editor final : public AudioProcessorEditor, private Timer {
         wave.snapshots.clear();
         if (!label.hasKeyboardFocus(true) && t.settings.label.empty())
             label.setText(t.hostName.empty() ? "Track" : String(t.hostName), false);
-        if (!session.hasKeyboardFocus(true) && t.settings.sessionLabel.empty())
-            session.setText("Untitled Project", false);
+        if (logicProject.available)
+            t.hostProject = logicProject.name;
+        if (!session.hasKeyboardFocus(true)) {
+            auto shown = String(t.activeProjectName());
+            if (shown.isEmpty() && !t.sessionLabelOverridden)
+                shown = "Untitled Project";
+            if (session.getText() != shown)
+                session.setText(shown, false);
+        }
         folderPath.setText(String(t.settings.root.string()), dontSendNotification);
         folderPath.setTooltip(String(t.settings.root.string()));
         maximumLength.setEnabled(!active);
@@ -2927,6 +3020,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 }
                 if (hasPin && !job.valid() && !wave.surface.isVisible()) {
                     message = "Flag at " + timelineTime(t.pin, wave.info.rate);
+                    if (const auto captured = capturedAt(t.pin); captured.isNotEmpty())
+                        message += String::fromUTF8("  ·  ") + captured;
                     if (t.range.end > t.range.first)
                         message += "  |  " + timelineTime(t.range.first, wave.info.rate) + " - " +
                                    timelineTime(t.range.end, wave.info.rate);
@@ -2955,7 +3050,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (active && t.minutes > 0)
             counter += "/" + clockTime(std::max<Frame>(0, std::llround(t.minutes * 60 * t.settings.rate) - frames),
                                        t.settings.rate);
-        time.setText(counter, dontSendNotification);
+        const Frame clockFrame = frames > 0 ? frames - 1 : 0;
+        String captured = frames > 0 ? capturedAt(clockFrame) : String();
+        if (captured.isEmpty() && active && t.recorder.capturing() && frames > 0)
+            captured = formatTimeOfDay(Time::getCurrentTime().toMilliseconds() / 1000.0);
+        time.setReadout(counter, captured);
         const bool canMove = hasTape && !engaged;
         const bool canAudition = canMove && previewRatesMatch(t.getSampleRate(), wave.info.rate);
         String status = st == Status::error    ? String(t.recorder.error())
@@ -2994,9 +3093,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
                 videoStatus.setText(status, dontSendNotification);
             }
             const auto captureStatus = t.videoCapture.status();
-            showPicture = captureStatus == VideoCaptureStatus::Recording ||
-                          captureStatus == VideoCaptureStatus::Finalizing ||
-                          tapeHasVideoPackage(t.selected);
+            const bool capturing = captureStatus == VideoCaptureStatus::Recording ||
+                                   captureStatus == VideoCaptureStatus::Finalizing;
+            videoButton.setCapturing(capturing);
+            videoButton.setTitle(capturing ? "Stop video capture" : "Start video capture");
+            videoButton.setTooltip(capturing ? "Stop video capture" : "Start video capture");
+            showPicture = capturing || tapeHasVideoPackage(t.selected);
         }
         if (videoPicture.isVisible() != showPicture) {
             videoPicture.setVisible(showPicture);
@@ -3015,10 +3117,8 @@ class Editor final : public AudioProcessorEditor, private Timer {
         setResizeLimits(740, 480, 3840, 2160);
         show(wave, title, state, time, track, detail, record, mark, open, first, back,
              play, pause, stop, forward, last, loop, publisher, save, follow, freeRecord, newRecording, panicButton,
-             settingsButton, videoButton, videoStatus, videoPicture, markersButton, label, session, meter, undo, redo,
-             previousMark, nextMark, trash);
-        addChildComponent(videoPanel);
-        videoPanel.setVisible(false);
+             settingsButton, videoButton, videoStatus, videoPicture, markersButton, projectCaption, trackCaption,
+             label, session, meter, undo, redo, previousMark, nextMark, trash);
         videoPicture.setVisible(false);
         videoStatus.setJustificationType(Justification::centredLeft);
         videoStatus.setColour(Label::textColourId, muted);
@@ -3028,34 +3128,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             message = "Ready";
             update();
         };
-        videoButton.onClick = [this] { openVideoPanel(); };
-        videoPanel.onClose = [this] {
-            t.videoCapture.cancelSelectCaptureArea();
-            videoPanel.selectArea.setEnabled(true);
-            videoPanel.setVisible(false);
-        };
-        videoPanel.onApply = [this](VideoSetup setup) {
-            applyVideoSetup(setup);
-            syncSettingsVideoControls();
-            videoPanel.setVisible(false);
-            update();
-        };
-        videoPanel.onSelectArea = [this] {
-            t.videoCapture.setSetup(t.videoSetup);
-            videoPanel.selectArea.setEnabled(false);
-            t.videoCapture.beginSelectCaptureArea([safe = Component::SafePointer<Editor>(this)](bool accepted) {
-                MessageManager::callAsync([safe, accepted] {
-                    if (!safe)
-                        return;
-                    safe->videoPanel.selectArea.setEnabled(true);
-                    if (accepted) {
-                        std::lock_guard lock(safe->t.controls);
-                        safe->t.videoSetup = safe->t.videoCapture.setup();
-                        safe->t.captureDisplay = safe->t.videoSetup.displayId;
-                    }
-                });
-            });
-        };
+        videoButton.onClick = [this] { toggleVideoCapture(); };
         title.setText(sketch::brand::productName, dontSendNotification);
         mark.setColour(TextButton::buttonColourId, amber);
         mark.setColour(TextButton::textColourOffId, background);
@@ -3108,11 +3181,25 @@ class Editor final : public AudioProcessorEditor, private Timer {
         freeRecord.onClick = [selectMode] { selectMode(false); };
         label.setText(t.settings.label, false);
         session.setText(t.settings.sessionLabel, false);
-        label.setTextToShowWhenEmpty("Track label override", Colours::grey);
+        label.setTextToShowWhenEmpty("Track name", Colours::grey);
         session.setTextToShowWhenEmpty("Project name", Colours::grey);
+        label.setTitle("Track name");
         session.setTitle("Project name");
-        session.setTooltip("Project name for new recordings and WAV filenames. Resuming keeps the current tape name.");
-        label.setTooltip("Track name for new recordings. Resuming keeps the current tape name.");
+        projectCaption.setText("Project name", dontSendNotification);
+        trackCaption.setText("Track name", dontSendNotification);
+        projectCaption.setJustificationType(Justification::bottomLeft);
+        trackCaption.setJustificationType(Justification::bottomLeft);
+        projectCaption.setColour(Label::textColourId, muted);
+        trackCaption.setColour(Label::textColourId, muted);
+        projectCaption.setBorderSize(BorderSize<int>(0, 4, 1, 4));
+        trackCaption.setBorderSize(BorderSize<int>(0, 4, 1, 4));
+        projectCaption.setInterceptsMouseClicks(false, false);
+        trackCaption.setInterceptsMouseClicks(false, false);
+        session.setTooltip("Project name for new recordings and WAV filenames. Starts as the Logic project name. "
+                           "After you edit it, your text stays and Logic no longer replaces it. "
+                           "Resuming keeps the current tape name.");
+        label.setTooltip("Track name for new recordings. Starts as the Logic track name. "
+                         "After you edit it, your text stays. Resuming keeps the current tape name.");
         label.onTextChange = [this] {
             std::lock_guard lock(t.controls);
             t.settings.label = label.getText().toStdString();
@@ -3120,6 +3207,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         session.onTextChange = [this] {
             std::lock_guard lock(t.controls);
             t.settings.sessionLabel = session.getText().toStdString();
+            t.sessionLabelOverridden = true;
         };
         maximumLength.setTitle("Maximum recording length in minutes");
         maximumLength.setInputRestrictions(6, "0123456789");
@@ -3189,7 +3277,11 @@ class Editor final : public AudioProcessorEditor, private Timer {
         recordings.onProject = [this](const String &id, const String &name) {
             std::lock_guard lock(t.controls);
             t.settings.projectId = id.toStdString();
-            if (name.isNotEmpty()) { t.settings.sessionLabel = name.toStdString(); session.setText(name, false); }
+            if (name.isNotEmpty()) {
+                t.settings.sessionLabel = name.toStdString();
+                t.sessionLabelOverridden = true;
+                session.setText(name, false);
+            }
             message = "Project association saved for new recordings. Existing tapes keep their association.";
             t.updateHostDisplay();
         };
@@ -3289,8 +3381,13 @@ class Editor final : public AudioProcessorEditor, private Timer {
 
         wave.changed = [this] {
             invalidate();
-            message = timelineTime(t.range.first, wave.info.rate) + " - " +
-                      timelineTime(t.range.end, wave.info.rate) + "  |  " +
+            auto endpoint = [this](Frame frame) {
+                auto text = timelineTime(frame, wave.info.rate);
+                if (const auto captured = capturedAt(frame); captured.isNotEmpty())
+                    text += String::fromUTF8("  ·  ") + captured;
+                return text;
+            };
+            message = endpoint(t.range.first) + " - " + endpoint(t.range.end) + "  |  " +
                       timelineTime(t.range.end - t.range.first, wave.info.rate);
         };
         wave.seek = [this](Frame f) { cueTape(f); };
@@ -3315,7 +3412,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         back.onClick = [skip] { skip(-1); };
         forward.onClick = [skip] { skip(1); };
-        play.setTooltip("Play the audio under the playhead. If the playhead is off the recording, playback starts at the beginning.");
+        play.setTooltip("Play from the loop start when Loop Playback is on, or from the playhead when it is off.");
         play.onClick = [this] {
             if (t.preview.playing.load() && t.preview.paused.load() && !t.preview.readFailed.load()) {
                 t.preview.paused = false;
@@ -3341,14 +3438,14 @@ class Editor final : public AudioProcessorEditor, private Timer {
         };
         loop.onClick = [this] {
             t.preview.loop = loop.getToggleState();
-            if (t.preview.playing && t.preview.loop)
-                startPlayheadPlayback(true);
+            if (t.preview.playing)
+                startPlayheadPlayback(t.preview.paused.load());
         };
         publisher.setText(String(sketch::brand::publisherName).toUpperCase(), dontSendNotification);
         publisher.setColour(Label::textColourId, mint);
         auto exportName = [this] {
             auto r = selection();
-            return filePrefix(wave.info.project.empty() ? t.settings.sessionLabel : wave.info.project,
+            return filePrefix(wave.info.project.empty() ? t.activeProjectName() : wave.info.project,
                               wave.info.track) +
                    "_" + std::to_string(r.first) + "-" + std::to_string(r.end);
         };
@@ -3418,8 +3515,10 @@ class Editor final : public AudioProcessorEditor, private Timer {
                  &storageTitle, &storageHelp, &storageStatus, &storageLow, &storageLowCaption, &storageCritical,
                  &storageCriticalCaption, &storageReserve, &storageReserveCaption, &storageUnavailable, &lengthTitle,
                  &lengthHelp, &maximumLength, &triggersTitle, &markerSpace, &markerHotkey, &clearHotkey, &markerMidi,
-                 &dontAskDelete, &videoSettingsTitle, &videoEnable, &videoEnableHelp, &videoSource, &videoRate,
-                 &videoResolution, &videoCamera, &videoSelectArea, &videoApplySettings, &licenseTitle, &editionLabel,
+                 &dontAskDelete, &videoSettingsTitle, &videoEnable, &videoEnableHelp,
+                 &videoSourceCaption, &videoSource,
+                 &videoRateCaption, &videoResolutionCaption, &videoRate, &videoResolution, &videoCameraCaption,
+                 &videoCamera, &videoSelectArea, &licenseTitle, &editionLabel,
                  &licenseKey, &activateLicense, &deactivateLicense, &revalidateLicense, &purchasePro, &supportLink,
                  &licenseStatus, &checkUpdates, &updateStatus, &editionOverride})
             settingsPage.content.addAndMakeVisible(c);
@@ -3427,6 +3526,12 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoSettingsTitle.setText("Video Capture", dontSendNotification);
         videoEnableHelp.setText("Start and stop with audio recording", dontSendNotification);
         videoEnableHelp.setColour(Label::textColourId, muted);
+        videoSourceCaption.setText("Capture source", dontSendNotification);
+        videoRateCaption.setText("Frame rate", dontSendNotification);
+        videoResolutionCaption.setText("Resolution", dontSendNotification);
+        videoCameraCaption.setText("Camera", dontSendNotification);
+        for (auto *caption : {&videoSourceCaption, &videoRateCaption, &videoResolutionCaption, &videoCameraCaption})
+            caption->setColour(Label::textColourId, muted);
         videoSource.addItem("Selected screen area", 1);
         videoSource.addItem("Camera", 2);
         videoSource.addItem("Screen and camera", 3);
@@ -3436,8 +3541,16 @@ class Editor final : public AudioProcessorEditor, private Timer {
         videoResolution.addItem("720p", 720);
         videoResolution.addItem("1080p", 1080);
         videoResolution.addItem("Original", 1);
-        videoEnable.onClick = [this] { syncSettingsVideoControls(); };
-        videoSource.onChange = [this] { syncSettingsVideoControls(); };
+        auto refreshVideoSettings = [this] {
+            commitVideoSettings();
+            syncSettingsVideoControls();
+            resized();
+        };
+        videoEnable.onClick = refreshVideoSettings;
+        videoSource.onChange = refreshVideoSettings;
+        videoRate.onChange = [this] { commitVideoSettings(); };
+        videoResolution.onChange = [this] { commitVideoSettings(); };
+        videoCamera.onChange = [this] { commitVideoSettings(); };
         videoSelectArea.onClick = [this] {
             t.videoCapture.setSetup(t.videoSetup);
             videoSelectArea.setEnabled(false);
@@ -3453,24 +3566,6 @@ class Editor final : public AudioProcessorEditor, private Timer {
                     }
                 });
             });
-        };
-        videoApplySettings.onClick = [this] {
-            VideoSetup setup = t.videoSetup;
-            setup.enabled = videoEnable.getToggleState();
-            setup.source = VideoSourceKind(jlimit(0, 2, videoSource.getSelectedId() - 1));
-            const int fps = videoRate.getSelectedId() > 0 ? videoRate.getSelectedId() : 5;
-            if (setup.source == VideoSourceKind::Camera)
-                setup.cameraFps = fps;
-            else
-                setup.screenFps = fps;
-            setup.resolution = videoResolution.getSelectedId() == 1 ? 0 : videoResolution.getSelectedId();
-            const auto devices = t.videoCapture.cameras();
-            const int cameraIndex = videoCamera.getSelectedItemIndex();
-            if (isPositiveAndBelow(cameraIndex, int(devices.size())))
-                setup.cameraDeviceId = devices[size_t(cameraIndex)].id;
-            applyVideoSetup(setup);
-            message = "Video settings saved";
-            update();
         };
         licenseTitle.setText("License", dontSendNotification);
         licenseKey.setTextToShowWhenEmpty("License key", Colours::grey);
@@ -3704,6 +3799,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             if (settingsOpen) {
                 commitLength();
                 commitStorage();
+                commitVideoSettings();
                 learningHotkey = false;
                 stopHotkeyCapture();
                 updateHotkeyButton();
@@ -3727,7 +3823,7 @@ class Editor final : public AudioProcessorEditor, private Timer {
             settingsOpen = !settingsOpen;
             for (auto *c : getChildren())
                 if (c != &title && c != &publisher && c != &settingsButton && c != &panicButton &&
-                    c != &settingsPage && c != &recordings && c != &workspaceComponent && c != &videoPanel)
+                    c != &settingsPage && c != &recordings && c != &workspaceComponent)
                     c->setVisible(!settingsOpen);
             settingsPage.setVisible(settingsOpen);
             workspaceComponent.setVisible(false);
@@ -3815,19 +3911,30 @@ class Editor final : public AudioProcessorEditor, private Timer {
         auto band = [&](FlexBox &row, float weight) {
             return FlexItem(0.f, 0.f, row).withFlex(weight).withMargin(FlexItem::Margin(0, 0, gap, 0));
         };
-        FlexBox header, identity, recordRow, markRow, markerRow, transportRow, actionRow, column;
+        const bool picture = videoPicture.isVisible();
+        const float headerFlex = 1.45f, identityFlex = 1.9f, recordFlex = 1.15f, markFlex = 1.3f;
+        const float waveFlex = picture ? 6.f : 8.f, pictureFlex = picture ? 4.5f : 0.f;
+        const float weightSum = headerFlex + identityFlex + recordFlex + markFlex + waveFlex + pictureFlex + 3.f;
+        const int bands = picture ? 9 : 8;
+        const float freeH = std::max(1.f, area.getHeight() - gap * float(bands - 1));
+        const float identityH = freeH * (identityFlex / weightSum);
+        const float captionH = std::clamp(identityH * 0.34f, 14.f, 26.f);
+        const float fieldH = std::max(18.f, identityH - captionH - gap * 0.25f);
+        FlexBox header, identity, projectColumn, trackColumn, recordRow, markRow, markerRow, transportRow, actionRow,
+            column;
         header.flexDirection = identity.flexDirection = recordRow.flexDirection = markRow.flexDirection =
             markerRow.flexDirection = transportRow.flexDirection = actionRow.flexDirection = FlexBox::Direction::row;
+        projectColumn.flexDirection = trackColumn.flexDirection = FlexBox::Direction::column;
         header.alignItems = identity.alignItems = recordRow.alignItems = markRow.alignItems = markerRow.alignItems =
-            transportRow.alignItems = actionRow.alignItems = FlexBox::AlignItems::stretch;
+            transportRow.alignItems = actionRow.alignItems = projectColumn.alignItems = trackColumn.alignItems =
+                FlexBox::AlignItems::stretch;
         column.flexDirection = FlexBox::Direction::column;
         column.alignItems = FlexBox::AlignItems::stretch;
-        time.setJustificationType(Justification::centredRight);
         const float square = getHeight() * 0.052f;
         header.items.add(cell(title, 1.6f));
         header.items.add(cell(publisher, 1.f));
         header.items.add(cell(track, 1.1f));
-        header.items.add(cell(time, 1.8f));
+        header.items.add(cell(time, 2.2f));
         header.items.add(FlexItem(panicButton).withWidth(square).withMinWidth(square).withFlex(0.f, 0.f, square)
                              .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
         if (videoButton.isVisible()) {
@@ -3835,10 +3942,24 @@ class Editor final : public AudioProcessorEditor, private Timer {
                                  .withMargin(FlexItem::Margin(0, cellGap, 0, 0)));
         }
         header.items.add(cell(settingsButton, 1.2f));
-        identity.items.add(cell(session, 1.4f));
-        identity.items.add(cell(label, 1.5f));
-        identity.items.add(cell(open, 1.45f));
-        identity.items.add(cell(state, 2.1f));
+        auto captionItem = [&](Component &c) {
+            return FlexItem(c).withHeight(captionH).withMargin(FlexItem::Margin(0, 0, gap * 0.2f, 0));
+        };
+        projectColumn.items.add(captionItem(projectCaption));
+        projectColumn.items.add(FlexItem(session).withFlex(1.f));
+        trackColumn.items.add(captionItem(trackCaption));
+        trackColumn.items.add(FlexItem(label).withFlex(1.f));
+        auto labeled = [&](FlexBox &stack, float weight) {
+            return FlexItem(0.f, 0.f, stack).withFlex(weight).withMargin(FlexItem::Margin(0, cellGap, 0, 0));
+        };
+        auto fieldAligned = [&](Component &c, float weight) {
+            return FlexItem(c).withFlex(weight).withHeight(fieldH).withAlignSelf(FlexItem::AlignSelf::flexEnd)
+                .withMargin(FlexItem::Margin(0, cellGap, 0, 0));
+        };
+        identity.items.add(labeled(projectColumn, 1.4f));
+        identity.items.add(labeled(trackColumn, 1.5f));
+        identity.items.add(fieldAligned(open, 1.45f));
+        identity.items.add(fieldAligned(state, 2.1f));
         recordRow.items.add(cell(follow, 1.4f));
         recordRow.items.add(cell(freeRecord, 1.05f));
         recordRow.items.add(cell(record, 1.25f));
@@ -3864,18 +3985,17 @@ class Editor final : public AudioProcessorEditor, private Timer {
         if (save.isVisible())
             actionRow.items.add(cell(save, 1.3f));
         actionRow.items.add(cell(detail, 3.f));
-        column.items.add(band(header, 1.f));
-        column.items.add(band(identity, 1.f));
-        column.items.add(band(recordRow, 1.15f));
-        if (videoPicture.isVisible())
-            column.items.add(FlexItem(videoPicture).withFlex(4.5f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
-        column.items.add(band(markRow, 1.3f));
-        column.items.add(FlexItem(wave).withFlex(videoPicture.isVisible() ? 6.f : 8.f).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        column.items.add(band(header, headerFlex));
+        column.items.add(band(identity, identityFlex));
+        column.items.add(band(recordRow, recordFlex));
+        if (picture)
+            column.items.add(FlexItem(videoPicture).withFlex(pictureFlex).withMargin(FlexItem::Margin(0, 0, gap, 0)));
+        column.items.add(band(markRow, markFlex));
+        column.items.add(FlexItem(wave).withFlex(waveFlex).withMargin(FlexItem::Margin(0, 0, gap, 0)));
         column.items.add(band(markerRow, 1.f));
         column.items.add(band(transportRow, 1.f));
         column.items.add(band(actionRow, 1.f));
         column.performLayout(area);
-        videoPanel.setBounds(getLocalBounds());
         const auto headerBottom = column.items[0].currentBounds.getBottom();
         settingsPage.setBounds(roundToInt(padX), roundToInt(headerBottom), roundToInt(getWidth() - padX * 2.f),
                                std::max(1, roundToInt(getHeight() - headerBottom - padY)));
@@ -3943,24 +4063,27 @@ class Editor final : public AudioProcessorEditor, private Timer {
         triggerRow.items.add(cell(markerMidi, 2.2f));
         stackRow(triggerRow, 1.f);
         if (videoFeatureOn()) {
-            FlexBox videoRow, videoQuality, videoActions;
-            videoRow.flexDirection = videoQuality.flexDirection = videoActions.flexDirection = FlexBox::Direction::row;
-            videoRow.alignItems = videoQuality.alignItems = videoActions.alignItems = FlexBox::AlignItems::stretch;
+            FlexBox videoQuality, videoQualityLabels;
+            videoQuality.flexDirection = videoQualityLabels.flexDirection = FlexBox::Direction::row;
+            videoQuality.alignItems = videoQualityLabels.alignItems = FlexBox::AlignItems::stretch;
             stack(videoSettingsTitle, 0.9f);
             stack(videoEnable, 1.f);
             stack(videoEnableHelp, 0.8f);
             if (videoSource.isVisible()) {
+                stack(videoSourceCaption, 0.7f);
                 stack(videoSource, 1.f);
                 if (videoSelectArea.isVisible())
                     stack(videoSelectArea, 1.f);
-                if (videoCamera.isVisible())
+                if (videoCamera.isVisible()) {
+                    stack(videoCameraCaption, 0.7f);
                     stack(videoCamera, 1.f);
+                }
+                videoQualityLabels.items.add(cell(videoRateCaption, 1.f));
+                videoQualityLabels.items.add(cell(videoResolutionCaption, 1.f));
+                stackRow(videoQualityLabels, 0.7f);
                 videoQuality.items.add(cell(videoRate, 1.f));
                 videoQuality.items.add(cell(videoResolution, 1.f));
                 stackRow(videoQuality, 1.f);
-                videoActions.items.add(cell(videoApplySettings, 0.f).withFlex(0.f, 0.f, getWidth() * 0.22f));
-                videoActions.items.add(FlexItem().withFlex(1.f));
-                stackRow(videoActions, 1.f);
             }
         }
         stack(licenseTitle, 0.9f);
@@ -3982,14 +4105,18 @@ class Editor final : public AudioProcessorEditor, private Timer {
         const float contentBottom = page.items.isEmpty() ? pagePad : page.items.getLast().currentBounds.getBottom();
         settingsPage.content.setSize(settingsPage.getWidth(), std::max(settingsPage.getHeight(), roundToInt(contentBottom + pagePad)));
         for (auto *label : {&title, &publisher, &state, &settingsTitle, &originTitle, &folderTitle, &storageTitle,
-                            &lengthTitle, &triggersTitle, &licenseTitle})
+                            &lengthTitle, &triggersTitle, &videoSettingsTitle, &licenseTitle})
             fitLabel(*label, true);
-        fitLabel(time, true, true);
         for (auto *label : {&track, &detail})
             fitLabel(*label, false);
+        for (auto *caption : {&projectCaption, &trackCaption}) {
+            caption->setMinimumHorizontalScale(1.f);
+            caption->setFont(FontOptions(std::max(11.f, sketch::ui::scaledText(float(caption->getHeight()), 0.72f))));
+        }
         for (auto *label : {&originHelp, &folderPath, &storageHelp, &storageStatus, &storageLowCaption,
                             &storageCriticalCaption, &storageReserveCaption, &storageUnavailable, &lengthHelp,
-                            &editionLabel, &licenseStatus, &updateStatus})
+                            &videoEnableHelp, &videoSourceCaption, &videoRateCaption, &videoResolutionCaption,
+                            &videoCameraCaption, &editionLabel, &licenseStatus, &updateStatus})
             fitWrappingLabel(*label, rowH);
         for (auto *field : {&label, &session, &maximumLength, &storageLow, &storageCritical, &storageReserve, &licenseKey})
             fitField(*field);

@@ -1,4 +1,5 @@
 #include "Storage.h"
+#include "MarkerEdits.h"
 #include "MusicalMap.h"
 #include <algorithm>
 #include <chrono>
@@ -220,6 +221,7 @@ void Recorder::process(const float *const *in, int channels, int count, Timing t
         return;
     }
     if (!t.clockNs) t.clockNs = hostNanos();
+    if (!t.wallNs) t.wallNs = wallClockNs();
     const auto now = ticks();
     const auto prior = lastCallback.exchange(now);
     if (prior && now - prior > std::max(500., 3000. * count / settings.rate))
@@ -273,6 +275,7 @@ void Recorder::run() {
                 auto &p = queue[read % slots];
                 auto t = p.timing;
                 if (t.clockNs) t.clockNs += uint64_t(std::llround(p.offset * 1e9 / settings.rate));
+                if (t.wallNs) t.wallNs += uint64_t(std::llround(p.offset * 1e9 / settings.rate));
                 if (t.sample != INT64_MIN)
                     t.sample += p.offset;
                 if (p.offset && t.playing && std::isfinite(t.beat)) {
